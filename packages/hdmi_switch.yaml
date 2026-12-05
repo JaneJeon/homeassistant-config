@@ -1,11 +1,12 @@
 # HDMI switch: which input the BZBGear switch is showing, and a control for the
 # phone's Home tab.
 #
-# The BZBGear BG-8K-HS21AR (2 inputs, 1 output) connects the screen to the Mac
-# (through the KVM) and the Xbox. The Green talks to it over RS-232 through
-# scripts/bzbgear.sh. The switch never reports on its own. Its input can also
-# change without Home Assistant (the switch's own button, its auto-switch, the
-# IR blaster), so asking the switch is the only way to know which input is active.
+# The BZBGear BG-8K-HS21AR (2 inputs, 1 output) connects the screen to the Xbox
+# (input 1) and the Mac (input 2, through the KVM). The Green talks to it over
+# RS-232 through scripts/bzbgear.sh. The switch never reports on its own. Its
+# input can also change without Home Assistant (the switch's own button, its
+# auto-switch, the IR blaster), so asking the switch is the only way to know
+# which input is active.
 #
 # Why it exists: Jane wanted a control that shows which input is active and
 # switches to the other (2026-11-01).
@@ -45,14 +46,21 @@ template:
   # The control: one choice with two options, so the phone can draw it as a
   # two-segment button with the showing input highlighted. Choosing an option
   # runs that input's script; the sensor above then re-reads the switch.
+  #
+  # input_sources is the one place that says which device is on which input.
+  # Its order is also the order of the phone's two buttons, input 1 on the
+  # left. The Xbox is on input 1 because it takes the screen whenever it turns
+  # on, so left means priority, as on the audio switch (Jane, 2026-12-04).
+  # The two Xbox automations in automations.yaml call the input scripts by
+  # number, so they change with this mapping.
   - select:
       - name: HDMI input
         unique_id: hdmi_input_select
         icon: mdi:video-input-hdmi
         variables:
           input_sources:
-            "1": Mac
-            "2": Xbox
+            "1": Xbox
+            "2": Mac
         availability: "{{ has_value('sensor.hdmi_input') }}"
         options: "{{ input_sources.values() | list }}"
         state: "{{ input_sources.get(states('sensor.hdmi_input')) }}"

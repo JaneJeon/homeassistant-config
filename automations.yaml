@@ -273,7 +273,8 @@
   mode: single
 - id: '1776555200832'
   alias: Automatically Switch HDMI Input When Xbox Turns Off
-  description: ''
+  description: Shows the Mac (HDMI input 2) when the Xbox turns off. Which device
+    is on which input is set in packages/hdmi_switch.yaml.
   triggers:
   - trigger: state
     entity_id:
@@ -284,7 +285,7 @@
     - 'on'
   conditions: []
   actions:
-  - action: script.hdmi_switch_to_input_1
+  - action: script.hdmi_switch_to_input_2
     metadata: {}
     data: {}
   mode: single
@@ -319,7 +320,8 @@
   max: 5
 - id: '1777844105178'
   alias: Automatically Switch HDMI Input When Xbox Turns On
-  description: ''
+  description: Shows the Xbox (HDMI input 1) when it turns on. Which device is on
+    which input is set in packages/hdmi_switch.yaml.
   triggers:
   - trigger: state
     entity_id:
@@ -330,7 +332,7 @@
     - 'off'
   conditions: []
   actions:
-  - action: script.hdmi_switch_to_input_2
+  - action: script.hdmi_switch_to_input_1
     metadata: {}
     data: {}
   mode: single
