@@ -139,9 +139,14 @@ class ArchiveTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg unavailable")
     def test_real_ffmpeg_rollover_and_restart(self):
-        jpeg = self.root / "sample.jpg"
-        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=green:s=32x32", "-frames:v", "1", "-threads", "1", str(jpeg)], check=True)
-        for offset in range(3):
+        # Changing the camera resolution during a day must preserve every frame.
+        for offset, size in enumerate(("64x48", "48x32", "32x24")):
+            jpeg = self.root / f"sample-{offset}.jpg"
+            subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                 "-i", f"color=green:s={size}", "-frames:v", "1", "-threads", "1", str(jpeg)],
+                check=True,
+            )
             self.archive.store_frame(self.now + timedelta(minutes=5 * offset), jpeg.read_bytes())
         self.archive.maintain(self.now + timedelta(days=1))
         daily = self.archive.daily / "2026-04-03.mp4"

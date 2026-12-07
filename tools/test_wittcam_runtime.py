@@ -35,7 +35,15 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         shutil.copytree(
             REPO / "custom_components/wittcam", self.root / "custom_components/wittcam"
         )
-        self.values = dict(brightness=0, contrast=0, saturation=0)
+        self.values = {
+            "brightness": "0",
+            "contrast": "0",
+            "saturation": "0",
+            "h_mirror": "0",
+            "v_flip": "1",
+            "resolution": "13",
+        }
+        self.setting_writes = []
         self.captures = 0
         self.offline = False
         app = web.Application()
@@ -47,7 +55,9 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
             return web.json_response(self.values)
 
         async def update(request):
-            self.values.update({k: int(v) for k, v in (await request.json()).items()})
+            changes = await request.json()
+            self.setting_writes.append(changes)
+            self.values.update(changes)
             return web.Response()
 
         async def capture(request):
@@ -81,21 +91,14 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
 
         def track(hass, action, **kwargs):
             unsubscribe = original_track(hass, action, **kwargs)
-            if action.__module__.endswith("wittcam.timelapse"):
-                registration = {"action": action, "active": True, "options": kwargs}
-                self.schedules.append(registration)
+            registration = {"action": action, "active": True, "options": kwargs}
+            self.schedules.append(registration)
 
-                def cancel():
-                    registration["active"] = False
-                    unsubscribe()
+            def cancel():
+                registration["active"] = False
+                unsubscribe()
 
-                return cancel
-            return unsubscribe
-
-        self.track_patch = patch.object(
-            event, "async_track_time_change", side_effect=track
-        )
-        self.track_patch.start()
+            return cancel
         self.resolver = ThreadedResolver()
         self.resolver_patch = patch(
             "homeassistant.helpers.aiohttp_client._async_get_or_create_resolver",
@@ -104,6 +107,14 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.resolver_patch.start()
         self.hass = HomeAssistant(str(self.root))
         loader.async_setup(self.hass)
+        integration = await loader.async_get_integration(self.hass, "wittcam")
+        await integration.async_get_component()
+        self.track_patch = patch.object(
+            sys.modules["custom_components.wittcam.timelapse"],
+            "async_track_time_change",
+            side_effect=track,
+        )
+        self.track_patch.start()
 
         result = await bootstrap.async_from_config_dict(
             {"homeassistant": {}, "wittcam": config}, self.hass
@@ -135,16 +146,21 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
 
         entities = entity_registry.async_get(self.hass)
         rows = [e for e in entities.entities.values() if e.platform == "wittcam"]
-        self.assertEqual(len(rows), 4)
+        self.assertEqual(
+            {e.entity_id for e in rows},
+            {
+                "camera.wittcam",
+                "number.wittcam_brightness",
+                "number.wittcam_contrast",
+                "number.wittcam_saturation",
+                "select.wittcam_resolution",
+                "switch.wittcam_flip_vertically",
+                "switch.wittcam_mirror_horizontally",
+            },
+        )
         self.assertEqual(len({e.device_id for e in rows}), 1)
         device = device_registry.async_get(self.hass).async_get(rows[0].device_id)
         self.assertIn(("wittcam", "aa:bb:cc:dd:ee:ff"), device.identifiers)
-        number = next(e.entity_id for e in rows if e.unique_id.endswith("_brightness"))
-        await self.hass.services.async_call(
-            "number", "set_value", {"entity_id": number, "value": 2}, blocking=True
-        )
-        self.assertEqual(self.values["brightness"], 2)
-        self.assertEqual(self.hass.states.get(number).state, "2")
         client = self.hass.data["wittcam"][entries[0].entry_id].client
         self.assertEqual(self.captures, 1)  # Startup capture, without viewers.
         client._frame_time = 0
@@ -218,6 +234,86 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.schedules), 2)
         self.assertEqual(sum(x["active"] for x in self.schedules), 1)
         self.assertEqual(self.captures, 7)
+
+    async def test_camera_setting_services_only_write_the_selected_field(self):
+        for field in ("brightness", "contrast", "saturation"):
+            state = self.hass.states.get(f"number.wittcam_{field}")
+            self.assertEqual(state.attributes["mode"], "box")
+
+        mirror = "switch.wittcam_mirror_horizontally"
+        flip = "switch.wittcam_flip_vertically"
+        resolution = "select.wittcam_resolution"
+        self.assertEqual(self.hass.states.get(mirror).state, "off")
+        self.assertEqual(self.hass.states.get(flip).state, "on")
+        self.assertEqual(self.hass.states.get(resolution).state, "UXGA (1600×1200)")
+
+        operations = [
+            (mirror, "turn_on", {}, {"h_mirror": "1"}, "on"),
+            (flip, "turn_off", {}, {"v_flip": "0"}, "off"),
+            (mirror, "turn_off", {}, {"h_mirror": "0"}, "off"),
+            (flip, "turn_on", {}, {"v_flip": "1"}, "on"),
+            (
+                resolution,
+                "select_option",
+                {"option": "VGA (640×480)"},
+                {"resolution": "8"},
+                "VGA (640×480)",
+            ),
+            (
+                "number.wittcam_brightness",
+                "set_value",
+                {"value": 2},
+                {"brightness": "2"},
+                "2",
+            ),
+        ]
+        for entity_id, service, data, change, expected_state in operations:
+            with self.subTest(entity_id=entity_id, service=service):
+                initial = self.values.copy()
+                write_count = len(self.setting_writes)
+                await self.hass.services.async_call(
+                    entity_id.split(".", 1)[0],
+                    service,
+                    {"entity_id": entity_id, **data},
+                    blocking=True,
+                )
+                self.assertEqual(self.values, initial | change)
+                self.assertEqual(self.setting_writes[write_count:], [change])
+                self.assertEqual(self.hass.states.get(entity_id).state, expected_state)
+
+    async def test_unsupported_fields_have_independent_availability(self):
+        entry = self.hass.config_entries.async_entries("wittcam")[0]
+        settings = self.hass.data["wittcam"][entry.entry_id].coordinator
+        mirror = "switch.wittcam_mirror_horizontally"
+        flip = "switch.wittcam_flip_vertically"
+        resolution = "select.wittcam_resolution"
+        registry = entity_registry.async_get(self.hass)
+        wittcam_ids = [
+            entity.entity_id
+            for entity in registry.entities.values()
+            if entity.platform == "wittcam"
+        ]
+        for field, value, entity, old_state in (
+            ("h_mirror", None, mirror, "off"),
+            ("v_flip", "9", flip, "on"),
+            ("resolution", "99", resolution, "UXGA (1600×1200)"),
+        ):
+            with self.subTest(field=field):
+                previous = self.values.pop(field)
+                if value is not None:
+                    self.values[field] = value
+                await settings.async_refresh()
+                self.assertEqual(
+                    {
+                        entity_id
+                        for entity_id in wittcam_ids
+                        if self.hass.states.get(entity_id).state == "unavailable"
+                    },
+                    {entity},
+                )
+                self.values[field] = previous
+                await settings.async_refresh()
+                self.assertEqual(self.hass.states.get(entity).state, old_state)
 
 
 if __name__ == "__main__":

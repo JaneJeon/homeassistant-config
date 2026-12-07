@@ -12,6 +12,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .client import CameraError, WittcamClient
@@ -19,7 +20,7 @@ from .const import DOMAIN
 from .timelapse import async_start_timelapse
 
 _LOGGER = logging.getLogger(__name__)
-PLATFORMS = [Platform.CAMERA, Platform.NUMBER]
+PLATFORMS = [Platform.CAMERA, Platform.NUMBER, Platform.SELECT, Platform.SWITCH]
 CONFIG_SCHEMA = vol.Schema(
     {DOMAIN: vol.Schema({vol.Required(CONF_HOST): cv.string})}, extra=vol.ALLOW_EXTRA
 )
@@ -30,6 +31,7 @@ class WittcamData:
     client: WittcamClient
     coordinator: DataUpdateCoordinator
     mac: str
+    device_info: DeviceInfo
     stop_timelapse: Callable[[], Awaitable[None]]
     unsubscribe_stop: Callable[[], None]
 
@@ -79,7 +81,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await stop_timelapse()
 
     unsubscribe = hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, on_stop)
-    data = WittcamData(client, coordinator, mac, stop_timelapse, unsubscribe)
+    device_info = DeviceInfo(
+        identifiers={(DOMAIN, mac)},
+        connections={(CONNECTION_NETWORK_MAC, mac)},
+        name="WittCam",
+        manufacturer="Ecowitt",
+        model="HP10",
+    )
+    data = WittcamData(
+        client, coordinator, mac, device_info, stop_timelapse, unsubscribe
+    )
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = data
     try:
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)

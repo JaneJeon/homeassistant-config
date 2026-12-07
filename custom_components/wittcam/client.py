@@ -9,7 +9,24 @@ import time
 import aiohttp
 from PIL import Image
 
-FIELDS = ("brightness", "contrast", "saturation")
+IMAGE_LEVEL_FIELDS = ("brightness", "contrast", "saturation")
+RESOLUTION_LABELS = {
+    13: "UXGA (1600×1200)",
+    12: "SXGA (1280×1024)",
+    10: "XGA (1024×768)",
+    9: "SVGA (800×600)",
+    8: "VGA (640×480)",
+    6: "CIF (400×296)",
+    5: "QVGA (320×240)",
+    3: "HQVGA (240×176)",
+    1: "QQVGA (160×120)",
+}
+_SETTING_CODES = {
+    **{field: ("-2", "-1", "0", "1", "2") for field in IMAGE_LEVEL_FIELDS},
+    "h_mirror": ("0", "1"),
+    "v_flip": ("0", "1"),
+    "resolution": tuple(map(str, RESOLUTION_LABELS)),
+}
 MAX_FRAME = 8 * 1024 * 1024
 
 
@@ -32,7 +49,7 @@ class WittcamClient:
     def __init__(self, session, host):
         self.session = session
         self.origin = f"http://{host}"
-        self._write_lock = asyncio.Lock()
+        self._settings_lock = asyncio.Lock()
         self._snapshot_task = None
         self._frame = None
         self._frame_time = 0
@@ -95,34 +112,31 @@ class WittcamClient:
         return mac
 
     async def async_settings(self):
+        async with self._settings_lock:
+            return await self._async_read_settings()
+
+    async def _async_read_settings(self):
         data = await self._request("GET", "/get_video_info")
         result = {}
-        try:
-            for field in FIELDS:
-                value = data[field]
-                if isinstance(value, bool) or str(value) not in {
-                    "-2",
-                    "-1",
-                    "0",
-                    "1",
-                    "2",
-                }:
-                    raise ValueError(field)
-                result[field] = int(value)
-        except (KeyError, TypeError, ValueError) as err:
-            raise CameraError("Invalid camera image settings") from err
+        for field, allowed in _SETTING_CODES.items():
+            code = str(data.get(field))
+            if code in allowed:
+                result[field] = int(code)
         return result
 
     async def async_set(self, field, value):
-        if field not in FIELDS or isinstance(value, bool) or value not in range(-2, 3):
+        code = str(value)
+        if type(value) is not int or code not in _SETTING_CODES.get(field, ()):
             raise ValueError("Invalid camera setting")
-        async with self._write_lock:
+        async with self._settings_lock:
             # A lost acknowledgement does not mean the camera rejected the write.
             try:
-                await self._request("POST", "/set_video_info", json={field: str(value)})
+                await self._request("POST", "/set_video_info", json={field: code})
             except CameraError:
                 pass
-            actual = await self.async_settings()
+            actual = await self._async_read_settings()
+            if field not in actual:
+                raise CameraError(f"Camera did not report a supported value for {field}")
             if actual[field] != value:
                 raise CameraError(
                     f"Camera did not apply {field}; actual value is {actual[field]}"
