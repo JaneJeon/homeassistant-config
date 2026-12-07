@@ -121,6 +121,23 @@ class ArchiveTests(unittest.TestCase):
         self.assertFalse(output.exists())
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg unavailable")
+    def test_corrupt_day_does_not_block_later_day_and_growth(self):
+        jpeg = self.root / "sample.jpg"
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=green:s=32x32", "-frames:v", "1", "-threads", "1", str(jpeg)], check=True)
+        bad_day = self.now - timedelta(days=1)
+        self.archive.store_frame(bad_day, b"\xff\xd8broken\xff\xd9")
+        # Simulate a photo left by an earlier failed archive attempt.
+        (self.archive.noon / f"{bad_day.date()}.jpg").write_bytes(b"poison")
+        self.archive.store_frame(self.now, jpeg.read_bytes())
+        with self.assertRaisesRegex(archive.ArchiveError, str(bad_day.date())):
+            self.archive.maintain(self.now + timedelta(days=1))
+        self.assertEqual(len(list((self.archive.frames / str(bad_day.date())).glob("*.jpg"))), 1)
+        self.assertFalse((self.archive.noon / f"{bad_day.date()}.jpg").exists())
+        self.assertTrue((self.archive.noon / f"{self.now.date()}.jpg").exists())
+        for video in (self.archive.daily / f"{self.now.date()}.mp4", self.archive.growth / "Plant growth.mp4"):
+            subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-xerror", "-i", str(video), "-f", "null", "-"], check=True)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg unavailable")
     def test_real_ffmpeg_rollover_and_restart(self):
         jpeg = self.root / "sample.jpg"
         subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=green:s=32x32", "-frames:v", "1", "-threads", "1", str(jpeg)], check=True)

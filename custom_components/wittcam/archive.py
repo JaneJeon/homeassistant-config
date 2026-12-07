@@ -90,7 +90,7 @@ class Archive:
                 for index, source in enumerate(frames):
                     (scratch_path / f"{index:08d}.jpg").symlink_to(source.resolve())
                 command = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-                           "-threads", "1", "-framerate", str(fps), "-i",
+                           "-xerror", "-threads", "1", "-framerate", str(fps), "-i",
                            str(scratch_path / "%08d.jpg"), "-vf",
                            "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "libx264",
                            "-threads", "1", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
@@ -141,18 +141,22 @@ class Archive:
 
         nearest = min(frames, key=distance)
         noon = self.noon / f"{day.isoformat()}.jpg"
-        if distance(nearest) <= 2 * 3600 * 1_000_000 and not noon.exists():
-            self._atomic_bytes(noon, nearest.read_bytes())
         output = self.daily / f"{day.isoformat()}.mp4"
         marker = self.verified / f"{day.isoformat()}.sha256"
         if marker.exists():
             if not output.exists() or self._file_hash(output) != marker.read_text():
                 raise ArchiveError(f"verified daily video is missing or changed: {output}")
         else:
+            # A photo from an earlier failed attempt is not validated either.
+            noon.unlink(missing_ok=True)
             # An existing file without our verification record may be unrelated or
             # truncated. Re-encode from staged originals before removing anything.
             self._encode(frames, output, 12)
             self._atomic_bytes(marker, self._file_hash(output).encode())
+        # The verified video covers all source frames. Save the selected photo
+        # before deleting any originals, so a restart can finish this step.
+        if distance(nearest) <= 2 * 3600 * 1_000_000 and not noon.exists():
+            self._atomic_bytes(noon, nearest.read_bytes())
         for frame in frames:
             frame.unlink()
         folder.rmdir()
@@ -160,6 +164,7 @@ class Archive:
     def maintain(self, now: datetime) -> None:
         self._check_time(now)
         today = now.date()
+        failures = []
         for folder in sorted(self.frames.iterdir()):
             if not folder.is_dir():
                 continue
@@ -168,7 +173,10 @@ class Archive:
             except ValueError:
                 continue
             if day < today:
-                self._finish_day(day, folder)
+                try:
+                    self._finish_day(day, folder)
+                except (ArchiveError, OSError) as exc:
+                    failures.append(f"{day}: {exc}")
         for video in self.daily.glob("*.mp4"):
             try:
                 day = date.fromisoformat(video.stem)
@@ -187,14 +195,19 @@ class Archive:
                 selected.append(photo)
         marker = self.work_dir / "growth-signature"
         output = self.growth / "Plant growth.mp4"
-        if not selected:
-            output.unlink(missing_ok=True)
-            marker.unlink(missing_ok=True)
-            return
-        digest = hashlib.sha256()
-        for photo in selected:
-            digest.update(photo.name.encode())
-        signature = digest.hexdigest()
-        if not output.exists() or not marker.exists() or marker.read_text() != signature:
-            self._encode(selected, output, 4)
-            self._atomic_bytes(marker, signature.encode())
+        try:
+            if not selected:
+                output.unlink(missing_ok=True)
+                marker.unlink(missing_ok=True)
+            else:
+                digest = hashlib.sha256()
+                for photo in selected:
+                    digest.update(photo.name.encode())
+                signature = digest.hexdigest()
+                if not output.exists() or not marker.exists() or marker.read_text() != signature:
+                    self._encode(selected, output, 4)
+                    self._atomic_bytes(marker, signature.encode())
+        except (ArchiveError, OSError) as exc:
+            failures.append(f"plant growth: {exc}")
+        if failures:
+            raise ArchiveError("archive maintenance failed: " + "; ".join(failures))
