@@ -35,6 +35,14 @@ jobs:
               /repo/tools/test_native_backup_integration.py
           done
 
+      - name: WittCam camera, time-lapse, and runtime checks
+        run: |
+          for version in "$(tr -d '[:space:]' < .ha-version)" 2026.11.2; do
+            docker run --rm --network none -v "$PWD:/repo:ro" -w /repo --entrypoint python3 \
+              "ghcr.io/home-assistant/home-assistant:${version}" \
+              -m unittest discover -s tools -p 'test_wittcam_*.py' -v
+          done
+
       # Runs Home Assistant's own config check, in the official image,
       # at the version in .ha-version (Renovate bumps it after each HA release).
       # --fail-on-warnings matters: without it, invalid integration config
