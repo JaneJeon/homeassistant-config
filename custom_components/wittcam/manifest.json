@@ -1,0 +1,10 @@
+{
+  "domain": "wittcam",
+  "name": "WittCam",
+  "version": "0.1.0",
+  "documentation": "https://github.com/JaneJeon/homeassistant-config/tree/master/custom_components/wittcam",
+  "codeowners": [],
+  "config_flow": true,
+  "integration_type": "device",
+  "iot_class": "local_polling"
+}

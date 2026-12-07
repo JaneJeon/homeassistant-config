@@ -30,6 +30,7 @@ custom_components/*
 # Temporary, repo-owned stall diagnostics. Other custom integrations stay in HACS.
 !custom_components/core_stall_watchdog/
 !custom_components/native_snapshot_backups/
+!custom_components/wittcam/
 www/community/
 
 # Local clutter.
