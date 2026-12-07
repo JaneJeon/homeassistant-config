@@ -67,12 +67,15 @@ class Archive:
     def store_frame(self, now: datetime, jpeg: bytes) -> None:
         self._check_time(now)
         day = self.frames / now.date().isoformat()
-        # UTC timestamp keeps order and distinguishes the repeated hour at DST end.
-        stamp = int(now.timestamp() * 1_000_000)
-        path = day / f"{stamp:020d}_{now:%H%M%S%f}.jpg"
+        # The startup capture and the clock share a slot. A reload must not
+        # speed up playback, and the two repeated fall-back hours are distinct.
+        slot = int(now.timestamp()) // 300 * 300
+        local_slot = datetime.fromtimestamp(slot, now.tzinfo)
+        path = day / f"{slot:020d}_{local_slot:%H%M%S%f}.jpg"
+        if path.exists():
+            return
         pending = sum(p.stat().st_size for p in self.frames.glob("*/*.jpg"))
-        previous = path.stat().st_size if path.exists() else 0
-        if pending - previous + len(jpeg) > MAX_PENDING_BYTES:
+        if pending + len(jpeg) > MAX_PENDING_BYTES:
             raise PendingFramesFull(f"pending frames would exceed {MAX_PENDING_BYTES} bytes")
         self._atomic_bytes(path, jpeg)
 

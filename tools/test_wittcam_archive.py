@@ -24,6 +24,12 @@ class ArchiveTests(unittest.TestCase):
         self.archive = archive.Archive(self.work, self.media)
         self.now = datetime(2026, 4, 3, 12, tzinfo=timezone.utc)
 
+    def test_restart_keeps_one_capture_per_five_minute_slot(self):
+        self.archive.store_frame(self.now, b"first")
+        restarted = archive.Archive(self.work, self.media)
+        restarted.store_frame(self.now + timedelta(minutes=3), b"second")
+        self.assertEqual([p.read_bytes() for p in restarted.frames.glob("*/*.jpg")], [b"first"])
+
     def test_cap_counts_all_pending_days_after_restart(self):
         self.archive.store_frame(self.now, b"1234")
         self.archive.store_frame(self.now - timedelta(days=1), b"123")
