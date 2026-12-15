@@ -1,0 +1,34 @@
+render_timelapse:
+  name: Create a time-lapse
+  description: >-
+    Use daylight photos from the last year. Times are local to the camera.
+    Green will notify you when the video is ready under Media → My media → WittCam → Custom.
+    A successful export replaces Latest.mp4.
+  fields:
+    start_date:
+      name: First day
+      description: Select the day to watch or the first day of a longer time-lapse.
+      required: true
+      selector:
+        date:
+    end_date:
+      name: Last day
+      description: Leave blank for a single day.
+      selector:
+        date:
+    start_time:
+      name: From
+      description: Earliest time on the first day. Leave blank for sunrise.
+      selector:
+        time:
+    end_time:
+      name: Through
+      description: Latest time on the last day. Leave blank for sunset.
+      selector:
+        time:
+    daily:
+      name: One photo per day
+      description: Use the photo closest to noon in the selected hours. Turn off to use every daylight photo.
+      default: false
+      selector:
+        boolean:
