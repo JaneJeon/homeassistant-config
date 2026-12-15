@@ -12,10 +12,14 @@ import re
 import shutil
 import subprocess
 import tempfile
+from threading import Event
+from time import monotonic
 
 
 MIN_FREE_BYTES = 5 * 1024**3
 FFMPEG_TIMEOUT_SECONDS = 15 * 60
+LONG_ENCODE_SECONDS_PER_FRAME = 4
+ENCODE_OVERHEAD_BYTES = 16 * 1024**2
 DAILY_RETENTION_DAYS = 30
 ORIGINAL_RETENTION_DAYS = 365
 FRAME_INTERVAL_SECONDS = 5 * 60
@@ -29,7 +33,7 @@ class ArchiveError(RuntimeError):
 
 
 class DiskSpaceLow(ArchiveError):
-    """Storing an original would use the free space reserve."""
+    """An archive write would use the free space reserve."""
 
 
 class LegacyFrameConflict(ArchiveError):
@@ -63,9 +67,11 @@ class Archive:
         self.verified = self.work_dir / "verified"
         self.daily = self.media_dir / "Daily"
         self.growth = self.media_dir / "Plant growth"
+        self.custom = self.media_dir / "Custom"
+        self._encoding_stopped = Event()
         self._verified_stats: dict[date, tuple[tuple[int, ...], tuple[int, ...]]] = {}
         self._last_original_prune: date | None = None
-        for directory in (self.frames, self.originals, self.noon, self.verified, self.daily, self.growth):
+        for directory in (self.frames, self.originals, self.noon, self.verified, self.daily, self.growth, self.custom):
             if directory.is_symlink():
                 raise ArchiveError(f"archive directory is a symlink: {directory}")
             directory.mkdir(parents=True, exist_ok=True)
@@ -75,7 +81,8 @@ class Archive:
                 shutil.rmtree(directory)
         for root, pattern in ((self.frames, "*/.wittcam-*"), (self.originals, "*/.wittcam-*"),
                               (self.noon, ".wittcam-*"), (self.daily, ".wittcam-*"),
-                              (self.growth, ".wittcam-*"), (self.verified, ".wittcam-*"),
+                              (self.growth, ".wittcam-*"), (self.custom, ".wittcam-*"),
+                              (self.verified, ".wittcam-*"),
                               (self.work_dir, ".wittcam-*")):
             for path in root.glob(pattern):
                 if not path.parent.is_symlink() and not path.is_symlink() and path.is_file():
@@ -229,47 +236,139 @@ class Archive:
         first, stop = sunrise.timestamp(), sunset.timestamp()
         return [path for slot, path in slots if first <= slot < stop]
 
-    def _encode(self, frames: list[Path], destination: Path, fps: int) -> None:
+    def render_range(self, start: datetime, end: datetime, *, daily: bool = False) -> int:
+        """Publish the selected daylight frames and return the number encoded."""
+        self._check_encoding()
+        try:
+            self._check_time(start)
+            self._check_time(end)
+        except ValueError as exc:
+            raise ArchiveError(str(exc)) from exc
+        first, last = start.timestamp(), end.timestamp()
+        if first > last:
+            raise ArchiveError("the start must be at or before the end")
+        date_difference = (end.date() - start.date()).days
+        if date_difference > ORIGINAL_RETENTION_DAYS:
+            raise ArchiveError(f"the start and end dates must be within {ORIGINAL_RETENTION_DAYS} days")
+
+        destination = self.custom / "Latest.mp4"
+        for path in (self.originals, self.custom, destination):
+            if path.is_symlink():
+                raise ArchiveError(f"archive path is a symlink: {path}")
+        frames = []
+        try:
+            for offset in range(date_difference + 1):
+                self._check_encoding()
+                day = start.date() + timedelta(days=offset)
+                selected = [path for path in self.iter_day(day)
+                            if first <= int(path.name.split("_", 1)[0]) <= last]
+                if daily and selected:
+                    frames.append(min(selected, key=self._distance_from_noon))
+                else:
+                    frames.extend(selected)
+            if not frames:
+                raise ArchiveError("there are no daylight originals in the selected range")
+
+            jpeg_bytes = sum(path.stat().st_size for path in frames)
+            # Leave headroom for the muxer's final packet and MP4 index after its size limit.
+            max_output_bytes = shutil.disk_usage(self.custom).free - MIN_FREE_BYTES - ENCODE_OVERHEAD_BYTES
+            if max_output_bytes < jpeg_bytes:
+                raise DiskSpaceLow("there is not enough space to render this range and keep 5 GiB free")
+
+            timeout = max(FFMPEG_TIMEOUT_SECONDS, len(frames) * LONG_ENCODE_SECONDS_PER_FRAME)
+            self._encode(frames, destination, 4 if daily else 12, max_output_bytes=max_output_bytes, timeout=timeout)
+        except OSError as exc:
+            raise ArchiveError(f"could not render custom video: {exc}") from exc
+        return len(frames)
+
+    def stop_encoding(self) -> None:
+        """Stop active and queued encodes when this archive is unloaded."""
+        self._encoding_stopped.set()
+
+    def _check_encoding(self) -> None:
+        if self._encoding_stopped.is_set():
+            raise ArchiveError("video encoding stopped because WittCam is unloading")
+
+    def _encode(
+        self,
+        frames: list[Path],
+        destination: Path,
+        fps: int,
+        *,
+        max_output_bytes: int | None = None,
+        timeout: int = FFMPEG_TIMEOUT_SECONDS,
+    ) -> None:
         """Verify every encoded frame before replacing the public video."""
+        self._check_encoding()
         fd, name = tempfile.mkstemp(prefix=".wittcam-", suffix=".tmp", dir=destination.parent)
         os.close(fd)
         temp = Path(name)
         try:
-            with tempfile.TemporaryDirectory(prefix="encode-", dir=self.work_dir) as scratch:
-                scratch_path = Path(scratch)
-                for index, source in enumerate(frames):
-                    (scratch_path / f"{index:08d}.jpg").symlink_to(source.resolve())
+            with tempfile.NamedTemporaryFile(mode="w", prefix=".wittcam-", dir=self.work_dir) as manifest:
+                # Relative file names allow FFmpeg's safe mode and need one scratch inode per video.
+                manifest.write("ffconcat version 1.0\n")
+                for source in frames:
+                    self._check_encoding()
+                    if source.is_symlink() or source.parent.is_symlink():
+                        raise ArchiveError(f"source frame is a symlink: {source}")
+                    relative = source.relative_to(self.work_dir).as_posix()
+                    manifest.write(f"file {relative}\nduration {1 / fps:.9f}\n")
+                manifest.flush()
                 command = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-                           "-xerror", "-threads", "1", "-filter_threads", "1", "-framerate", str(fps), "-i",
-                           str(scratch_path / "%08d.jpg"), "-vf",
+                           "-xerror", "-threads", "1", "-filter_threads", "1", "-r", str(fps),
+                           "-f", "concat", "-safe", "1", "-protocol_whitelist", "file",
+                           "-format_whitelist", "concat,image2,jpeg_pipe,mjpeg", "-i", manifest.name, "-vf",
                            "scale=1600:1200:force_original_aspect_ratio=decrease:force_divisible_by=2,"
                            "pad=1600:1200:(ow-iw)/2:(oh-ih)/2,setsar=1", "-c:v", "libx264", "-preset", "veryfast",
-                           "-threads", "1", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-                           "-f", "mp4", str(temp)]
-                self._run(command, "encode")
-                result = self._run([self.ffmpeg, "-hide_banner", "-loglevel", "error", "-xerror",
-                                    "-threads", "1", "-i", str(temp), "-map", "0:v:0",
-                                    "-f", "framemd5", "-"], "verify")
-                decoded = sum(1 for line in result.stdout.splitlines() if line and not line.startswith(b"#"))
-                if decoded != len(frames):
-                    raise ArchiveError(f"verification decoded {decoded} frames, expected {len(frames)}")
+                           "-threads", "1", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+                if max_output_bytes is not None:
+                    command.extend(["-fs", str(max_output_bytes)])
+                command.extend(["-f", "mp4", str(temp)])
+                self._run(command, "encode", timeout=timeout)
+            result = self._run([self.ffmpeg, "-hide_banner", "-loglevel", "error", "-xerror",
+                                "-threads", "1", "-i", str(temp), "-map", "0:v:0",
+                                "-progress", "pipe:1", "-stats_period", "60", "-f", "null", "-"],
+                               "verify", timeout=timeout)
+            decoded = 0
+            for line in result.stdout.splitlines():
+                if line.startswith(b"frame="):
+                    decoded = int(line.removeprefix(b"frame="))
+            if decoded != len(frames):
+                raise ArchiveError(f"verification decoded {decoded} frames, expected {len(frames)}")
+            self._check_encoding()
             os.replace(temp, destination)
         finally:
             temp.unlink(missing_ok=True)
 
-    @staticmethod
-    def _run(command: list[str], operation: str) -> subprocess.CompletedProcess:
+    def _run(
+        self, command: list[str], operation: str, *, timeout: int = FFMPEG_TIMEOUT_SECONDS
+    ) -> subprocess.CompletedProcess:
+        self._check_encoding()
+        deadline = monotonic() + timeout
         try:
-            result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
-                                    timeout=FFMPEG_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired as exc:
-            raise ArchiveError(f"ffmpeg {operation} timed out after {FFMPEG_TIMEOUT_SECONDS} seconds") from exc
+            with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as process:
+                try:
+                    while True:
+                        self._check_encoding()
+                        remaining = deadline - monotonic()
+                        if remaining <= 0:
+                            raise ArchiveError(f"ffmpeg {operation} timed out after {timeout} seconds")
+                        try:
+                            stdout, stderr = process.communicate(timeout=min(1, remaining))
+                        except subprocess.TimeoutExpired:
+                            continue
+                        break
+                finally:
+                    if process.poll() is None:
+                        process.kill()
         except OSError as exc:
             raise ArchiveError(f"ffmpeg {operation} failed: {exc}") from exc
-        if result.returncode:
-            detail = result.stderr.decode(errors="replace").strip()
+        self._check_encoding()
+        if process.returncode:
+            detail = stderr.decode(errors="replace").strip()
             raise ArchiveError(f"ffmpeg {operation} failed: {detail}")
-        return result
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
     @staticmethod
     def _file_hash(path: Path) -> str:
@@ -338,6 +437,7 @@ class Archive:
 
     def maintain(self, now: datetime) -> None:
         self._check_time(now)
+        self._check_encoding()
         today = now.date()
         failures = []
         days_to_encode = [today - timedelta(days=offset) for offset in range(DAILY_RETENTION_DAYS, 0, -1)]
@@ -353,10 +453,12 @@ class Archive:
             days_to_encode = []
         cutoff = today - timedelta(days=DAILY_RETENTION_DAYS)
         for day in days_to_encode:
+            self._check_encoding()
             try:
                 self._finish_day(day)
             except (ArchiveError, OSError) as exc:
                 failures.append(f"{day}: {exc}")
+        self._check_encoding()
         for video in self.daily.glob("*.mp4"):
             try:
                 day = date.fromisoformat(video.stem)

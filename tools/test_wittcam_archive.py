@@ -1,15 +1,19 @@
 """Local archive tests; no Home Assistant or deployment required."""
 
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 SPEC = importlib.util.spec_from_file_location("wittcam_archive", Path(__file__).resolve().parents[1] / "custom_components/wittcam/archive.py")
 archive = importlib.util.module_from_spec(SPEC)
@@ -224,6 +228,192 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(self.archive.iter_day(self.now.date()), [])
         self.assertEqual(len(list(self.archive.originals.glob("*/*.jpg"))), 1)
 
+    def test_custom_range_includes_exact_afternoon_bounds_and_excludes_night(self):
+        sunrise = self.now.replace(hour=6)
+        sunset = self.now.replace(hour=15, minute=5)
+
+        def daylight(day):
+            return sunrise, sunset
+
+        self.archive = archive.Archive(self.work, self.media, daylight=daylight)
+        start = self.now.replace(hour=13)
+        end = self.now.replace(hour=15)
+        for when, body in ((start - timedelta(minutes=5), b"before"), (start, b"first"),
+                           (end, b"last"), (sunset, b"night")):
+            self.archive.store_frame(when, body)
+        with patch.object(self.archive, "_encode") as encode:
+            count = self.archive.render_range(start, end)
+            wider = self.archive.render_range(start, sunset)
+        self.assertEqual(count, 2)
+        self.assertEqual(wider, 2)
+        for call in encode.call_args_list:
+            frames, destination, fps = call.args
+            self.assertEqual([path.read_bytes() for path in frames], [b"first", b"last"])
+            self.assertEqual(destination, self.media / "Custom" / "Latest.mp4")
+            self.assertEqual(fps, 12)
+
+    def test_custom_range_daily_uses_noon_near_each_nonempty_date(self):
+        earlier = self.now - timedelta(days=2)
+        for when, body in ((earlier, b"out of range noon"), (earlier.replace(hour=14), b"first afternoon"),
+                           (earlier.replace(hour=15), b"later afternoon"), (self.now.replace(hour=9), b"early morning"),
+                           (self.now.replace(hour=11), b"last morning"), (self.now, b"out of range noon")):
+            self.archive.store_frame(when, body)
+        start = earlier.replace(hour=13)
+        end = self.now.replace(hour=11)
+        with patch.object(self.archive, "_encode") as encode:
+            self.assertEqual(self.archive.render_range(start, end), 4)
+            self.assertEqual(self.archive.render_range(start, end, daily=True), 2)
+        all_frames, _, all_fps = encode.call_args_list[0].args
+        daily_frames, _, daily_fps = encode.call_args_list[1].args
+        self.assertEqual([p.read_bytes() for p in all_frames],
+                         [b"first afternoon", b"later afternoon", b"early morning", b"last morning"])
+        self.assertEqual(all_fps, 12)
+        self.assertEqual([p.read_bytes() for p in daily_frames], [b"first afternoon", b"last morning"])
+        self.assertEqual(daily_fps, 4)
+
+    def test_custom_range_distinguishes_repeated_dst_hour(self):
+        zone = ZoneInfo("America/Los_Angeles")
+        earlier = datetime.fromisoformat("2026-11-01T01:30:00-07:00").astimezone(zone)
+        later = datetime.fromisoformat("2026-11-01T01:15:00-08:00").astimezone(zone)
+        self.archive.store_frame(earlier, b"first offset")
+        self.archive.store_frame(later, b"second offset")
+        with patch.object(self.archive, "_encode") as encode:
+            self.assertEqual(self.archive.render_range(earlier, later), 2)
+            self.assertEqual(self.archive.render_range(later, later), 1)
+            with self.assertRaisesRegex(archive.ArchiveError, "start must be at or before"):
+                self.archive.render_range(later, earlier)
+        self.assertEqual([p.read_bytes() for p in encode.call_args_list[0].args[0]],
+                         [b"first offset", b"second offset"])
+        self.assertEqual([p.read_bytes() for p in encode.call_args_list[1].args[0]], [b"second offset"])
+
+    def test_custom_range_invalid_or_empty_requests_keep_the_previous_video(self):
+        output = self.archive.custom / "Latest.mp4"
+        output.write_bytes(b"previous video")
+        with patch.object(self.archive, "_encode") as encode:
+            with self.assertRaisesRegex(archive.ArchiveError, "timezone-aware"):
+                self.archive.render_range(self.now.replace(tzinfo=None), self.now)
+            with self.assertRaisesRegex(archive.ArchiveError, "within 365 days"):
+                self.archive.render_range(self.now, self.now + timedelta(days=366))
+            with self.assertRaisesRegex(archive.ArchiveError, "no daylight originals"):
+                self.archive.render_range(self.now, self.now + timedelta(days=365))
+        encode.assert_not_called()
+        self.assertEqual(output.read_bytes(), b"previous video")
+
+    def test_custom_range_reserves_disk_space_for_jpeg_bytes(self):
+        output = self.archive.custom / "Latest.mp4"
+        output.write_bytes(b"previous video")
+        self.archive.store_frame(self.now, b"JPEG")
+        self.disk_usage.return_value.free = archive.MIN_FREE_BYTES + archive.ENCODE_OVERHEAD_BYTES + 3
+        with patch.object(self.archive, "_encode") as encode:
+            with self.assertRaises(archive.DiskSpaceLow):
+                self.archive.render_range(self.now, self.now)
+        encode.assert_not_called()
+        self.assertEqual(output.read_bytes(), b"previous video")
+        self.disk_usage.assert_called_with(self.archive.custom)
+
+    def test_custom_range_leaves_symlink_targets_untouched(self):
+        output = self.archive.custom / "Latest.mp4"
+        outside = self.root / "outside.mp4"
+        outside.write_bytes(b"outside file")
+        self.archive.store_frame(self.now, b"JPEG")
+        output.symlink_to(outside)
+        with self.assertRaisesRegex(archive.ArchiveError, "symlink"):
+            self.archive.render_range(self.now, self.now)
+        self.assertTrue(output.is_symlink())
+        self.assertEqual(outside.read_bytes(), b"outside file")
+
+    def test_long_custom_range_uses_one_manifest_and_proportional_timeout(self):
+        self.archive.store_frame(self.now, b"JPEG")
+        frame = self.archive.iter_day(self.now.date())[0]
+        calls = []
+        count = 50_000
+
+        def run(command, operation, *, timeout):
+            calls.append((operation, timeout))
+            if operation == "encode":
+                manifest = Path(command[command.index("-i") + 1])
+                self.assertEqual(list(self.work.glob(".wittcam-*")), [manifest])
+                self.assertEqual(manifest.read_text().count("file originals/"), count)
+                self.assertIn("-fs", command)
+            return subprocess.CompletedProcess([], 0, f"frame={count}\nprogress=end\n".encode(), b"")
+
+        with (patch.object(self.archive, "iter_day", return_value=[frame] * count),
+              patch.object(self.archive, "_run", side_effect=run)):
+            self.assertEqual(self.archive.render_range(self.now, self.now), count)
+        self.assertEqual(calls, [("encode", count * 4), ("verify", count * 4)])
+        self.assertFalse(list(self.work.glob(".wittcam-*")))
+        self.assertFalse(list(self.archive.custom.glob(".wittcam-*")))
+
+    def test_custom_range_count_mismatch_preserves_previous_video(self):
+        output = self.archive.custom / "Latest.mp4"
+        output.write_bytes(b"previous video")
+        self.archive.store_frame(self.now, b"JPEG")
+        with patch.object(self.archive, "_run", return_value=subprocess.CompletedProcess([], 0, b"frame=0\n", b"")):
+            with self.assertRaisesRegex(archive.ArchiveError, "decoded 0 frames, expected 1"):
+                self.archive.render_range(self.now, self.now)
+        self.assertEqual(output.read_bytes(), b"previous video")
+        self.assertFalse(list(self.work.glob(".wittcam-*")))
+        self.assertFalse(list(self.archive.custom.glob(".wittcam-*")))
+
+    def test_stopping_custom_range_reaps_the_active_process(self):
+        output = self.archive.custom / "Latest.mp4"
+        output.write_bytes(b"previous video")
+        self.archive.store_frame(self.now, b"JPEG")
+        processes = []
+        communicating = Event()
+        popen = subprocess.Popen
+
+        def start_sleeping_process(command, **kwargs):
+            process = popen([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
+            processes.append(process)
+            communicate = process.communicate
+
+            def signal_communicate(**kwargs):
+                communicating.set()
+                return communicate(**kwargs)
+
+            process.communicate = signal_communicate
+            return process
+
+        with (patch.object(archive.subprocess, "Popen", side_effect=start_sleeping_process),
+              ThreadPoolExecutor(max_workers=1) as worker):
+            render = worker.submit(self.archive.render_range, self.now, self.now)
+            try:
+                self.assertTrue(communicating.wait(timeout=3))
+                self.assertIsNone(processes[0].poll())
+            finally:
+                self.archive.stop_encoding()
+            with self.assertRaisesRegex(archive.ArchiveError, "WittCam is unloading"):
+                render.result(timeout=3)
+        self.assertIsNotNone(processes[0].returncode)
+        self.assertEqual(output.read_bytes(), b"previous video")
+        self.assertFalse(list(self.work.glob(".wittcam-*")))
+        self.assertFalse(list(self.archive.custom.glob(".wittcam-*")))
+
+    def test_stopping_after_verification_preserves_previous_video(self):
+        output = self.archive.custom / "Latest.mp4"
+        output.write_bytes(b"previous video")
+        self.archive.store_frame(self.now, b"JPEG")
+
+        def run(command, operation, *, timeout):
+            if operation == "verify":
+                self.archive.stop_encoding()
+            return subprocess.CompletedProcess(command, 0, b"frame=1\nprogress=end\n", b"")
+
+        with patch.object(self.archive, "_run", side_effect=run):
+            with self.assertRaisesRegex(archive.ArchiveError, "WittCam is unloading"):
+                self.archive.render_range(self.now, self.now)
+        self.assertEqual(output.read_bytes(), b"previous video")
+
+    def test_custom_range_restart_cleans_private_output_temp_files(self):
+        temporary = self.archive.custom / ".wittcam-old.tmp"
+        temporary.write_bytes(b"interrupted output")
+        output = self.archive.custom / "Latest.mp4"
+        output.write_bytes(b"previous video")
+        archive.Archive(self.work, self.media)
+        self.assertFalse(temporary.exists())
+        self.assertEqual(output.read_bytes(), b"previous video")
+
     def test_unverified_existing_daily_video_is_reencoded(self):
         self.archive.store_frame(self.now, b"original")
         output = self.archive.daily / "2026-04-03.mp4"
@@ -270,9 +460,8 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(len(restarted.iter_day(self.now.date())), 1)
 
     def test_ffmpeg_timeout_is_reported(self):
-        with patch.object(archive.subprocess, "run", side_effect=subprocess.TimeoutExpired("ffmpeg", 1)):
-            with self.assertRaisesRegex(archive.ArchiveError, "timed out"):
-                self.archive._run(["ffmpeg"], "encode")
+        with self.assertRaisesRegex(archive.ArchiveError, "timed out"):
+            self.archive._run([sys.executable, "-c", "import time; time.sleep(60)"], "encode", timeout=1)
 
     def test_verify_failure_does_not_replace_published_video(self):
         source = self.work / "source.jpg"
@@ -334,6 +523,14 @@ class ArchiveTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(details.strip(), "1600,1200,3")
+        self.assertEqual(self.archive.render_range(self.now, self.now + timedelta(minutes=10)), 3)
+        custom = self.archive.custom / "Latest.mp4"
+        details = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries",
+             "stream=width,height,r_frame_rate,nb_read_frames", "-of", "csv=p=0", str(custom)],
+            text=True,
+        )
+        self.assertEqual(details.strip(), "1600,1200,12/1,3")
         archive.Archive(self.work, self.media).maintain(self.now + timedelta(days=1))
         self.assertTrue(daily.exists())
 

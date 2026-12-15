@@ -19,6 +19,7 @@ from homeassistant.helpers.start import async_at_started
 from homeassistant.util import dt as dt_util
 
 from .archive import FRAME_INTERVAL_SECONDS, Archive, ArchiveError
+from .render import async_register_render_action
 
 _LOGGER = logging.getLogger(__name__)
 _NOTIFICATION = "wittcam_timelapse"
@@ -58,6 +59,7 @@ async def async_start_timelapse(
     archive_error: str | None = None
     last_notification: str | None = ""  # Dismiss any restored notification on success.
     stopped = False
+    export_task: asyncio.Task[None] | None = None
     unsubscribe: Callable[[], None] | None = None
 
     @callback
@@ -100,10 +102,14 @@ async def async_start_timelapse(
             migration_failure = now.date(), f"Archive: {err}"
         archive = new_archive
 
-    async def capture(now: datetime, startup: bool) -> None:
-        nonlocal sun_error, capture_error
+    async def get_archive() -> Archive | None:
         if initialization is not None:
             await asyncio.shield(initialization)
+        return archive
+
+    async def capture(now: datetime, startup: bool) -> None:
+        nonlocal sun_error, capture_error
+        current_archive = await get_archive()
         if stopped:
             return
 
@@ -126,10 +132,10 @@ async def async_start_timelapse(
                     update_notification()
                     return
 
-        if archive is not None and sun_state == STATE_ABOVE_HORIZON:
+        if current_archive is not None and sun_state == STATE_ABOVE_HORIZON:
             try:
                 jpeg = await snapshot()
-                await hass.async_add_executor_job(archive.store_frame, now, jpeg)
+                await hass.async_add_executor_job(current_archive.store_frame, now, jpeg)
             except Exception as err:
                 capture_error = f"Capture: {err}"
             else:
@@ -138,18 +144,21 @@ async def async_start_timelapse(
 
     async def maintain(now: datetime, previous_capture: asyncio.Task[None] | None) -> None:
         nonlocal archive_error, migration_failure, retry_at
-        if initialization is not None:
-            await asyncio.shield(initialization)
+        current_archive = await get_archive()
         if previous_capture is not None:
             await asyncio.shield(previous_capture)
         if stopped:
             return
 
-        if archive is not None:
+        if current_archive is not None:
             try:
                 async with encoder_lock:
-                    await hass.async_add_executor_job(archive.maintain, now)
+                    if stopped:
+                        return
+                    await hass.async_add_executor_job(current_archive.maintain, now)
             except Exception as err:
+                if stopped:
+                    return
                 archive_error = f"Archive: {err}"
             else:
                 archive_error = None
@@ -201,16 +210,24 @@ async def async_start_timelapse(
             unsubscribe = async_track_time_change(hass, schedule, minute="/5", second=0)
             schedule(dt_util.now(), startup=True)
 
+    remove_render_action = async_register_render_action(hass, get_archive, encoder_lock)
     cancel_start = async_at_started(hass, start)
 
     async def stop() -> None:
-        nonlocal stopped
+        nonlocal stopped, export_task
         if not stopped:
             stopped = True
+            export_task = remove_render_action()
+            if archive is not None:
+                archive.stop_encoding()
             cancel_start()
             if unsubscribe is not None:
                 unsubscribe()
-        tasks = (task for task in (initialization, capture_task, maintenance_task) if task is not None)
+        tasks = (
+            task
+            for task in (initialization, capture_task, maintenance_task, export_task)
+            if task is not None
+        )
         await asyncio.shield(asyncio.gather(*tasks))
 
     return stop

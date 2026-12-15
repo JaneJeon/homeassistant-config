@@ -1,7 +1,7 @@
 """Exercise the YAML-imported integration in an official Home Assistant image."""
 
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from io import BytesIO
 from pathlib import Path
 import re
@@ -19,6 +19,7 @@ from aiohttp.resolver import ThreadedResolver
 from homeassistant import bootstrap, loader
 from homeassistant.components import persistent_notification
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import device_registry, entity_registry, event
 from homeassistant.util import dt as dt_util
 import yaml
@@ -191,6 +192,16 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         return entry["message"] if entry else ""
 
     @property
+    def export_notification(self):
+        entry = persistent_notification._async_get_or_create_notifications(self.hass).get(
+            "wittcam_export"
+        )
+        return entry["message"] if entry else ""
+
+    async def render(self, **data):
+        await self.hass.services.async_call("wittcam", "render_timelapse", data, blocking=True)
+
+    @property
     def originals(self):
         return sorted((self.root / ".storage/wittcam/originals").glob("*/*.jpg"))
 
@@ -352,14 +363,19 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
             if not release.wait(8):
                 raise RuntimeError("test did not release maintenance")
 
-        with patch.object(
-            self.archive.Archive, "maintain", autospec=True, side_effect=slow_maintenance
-        ) as maintain:
+        with (
+            patch.object(
+                self.archive.Archive, "maintain", autospec=True, side_effect=slow_maintenance
+            ) as maintain,
+            patch.object(self.archive.Archive, "render_range", autospec=True) as render,
+        ):
             unload = None
             try:
                 self.assertTrue(await self.hass.config_entries.async_setup(entry_id))
                 await asyncio.wait_for(started.wait(), 3)
+                await self.render(start_date=self.now.date())
                 await self.settle()
+                self.assertIn("Export queued", self.export_notification)
                 for capture_count in (3, 4):
                     self.client._frame_time = 0
                     self.fire_tick()
@@ -367,6 +383,7 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(self.captures, capture_count)
                 self.assertEqual(len(self.originals), 3)
                 self.assertEqual(maintain.call_count, 1)
+                render.assert_not_called()
 
                 unload = asyncio.create_task(self.hass.config_entries.async_unload(entry_id))
                 await self.settle()
@@ -376,6 +393,9 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
                 release.set()
                 if unload is not None:
                     self.assertTrue(await asyncio.wait_for(unload, 3))
+
+        render.assert_not_called()
+        self.assertIn("Export cancelled because WittCam unloaded", self.export_notification)
 
     async def test_archive_retry_and_independent_capture_errors(self):
         entry_id = self.entry.entry_id
@@ -452,6 +472,145 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(maintain.call_count, 2)
             self.assertEqual(self.captures, 3)
             self.assertEqual(self.notification, "")
+
+    async def test_render_action_uses_ha_local_time_and_reports_counts(self):
+        yesterday = self.now.date() - timedelta(days=1)
+        with patch.object(self.archive.Archive, "render_range", autospec=True, return_value=1) as render:
+            # Earlier clock time on the next date is valid for daily and continuous playback.
+            await self.render(
+                start_date=yesterday.isoformat(),
+                end_date=self.now.date().isoformat(),
+                start_time="15:00:00",
+                end_time="10:30:00",
+                daily=True,
+            )
+            await self.settle()
+            _, start, end = render.call_args.args
+            self.assertEqual(start, datetime.combine(yesterday, time(15), self.local_zone))
+            self.assertEqual(end, datetime.combine(self.now.date(), time(10, 30), self.local_zone))
+            self.assertEqual(start.astimezone(UTC).hour, 22)
+            self.assertEqual(render.call_args.kwargs, {"daily": True})
+            self.assertIn("Exported 1 photo to Custom", self.export_notification)
+            self.assertIn("Skipped 1 date", self.export_notification)
+            self.assertIn("15:00:00 through", self.export_notification)
+            self.assertIn(
+                "[Open Custom videos](/media-browser/browser/", self.export_notification
+            )
+            self.assertIn("%2FCustom)", self.export_notification)
+
+            await self.render(start_date=self.now.date())
+            await self.settle()
+            _, start, end = render.call_args.args
+            self.assertEqual(start, datetime.combine(self.now.date(), time.min, self.local_zone))
+            self.assertEqual(end, datetime.combine(self.now.date(), time.max, self.local_zone))
+            self.assertEqual(render.call_args.kwargs, {"daily": False})
+            self.assertNotIn("Skipped", self.export_notification)
+
+            november_1 = date(self.now.year - 1, 11, 1)
+            fall_back = november_1 + timedelta(days=(6 - november_1.weekday()) % 7)
+            await self.render(start_date=fall_back, start_time="01:15:00", end_time="01:30:00")
+            await self.settle()
+            _, start, end = render.call_args.args
+            self.assertEqual(start.astimezone(UTC).time(), time(8, 15))
+            self.assertEqual(end.astimezone(UTC).time(), time(9, 30))
+
+    async def test_render_action_rejects_bad_ranges_and_reports_failures(self):
+        today = self.now.date()
+        oldest = today - timedelta(days=365)
+        march_8 = date(today.year, 3, 8)
+        spring_forward = march_8 + timedelta(days=(6 - march_8.weekday()) % 7)
+        with patch.object(self.archive.Archive, "render_range", autospec=True) as render:
+            for data in (
+                {},
+                {"start_date": "2026-13-01"},
+                {"start_date": datetime.combine(today, time(12))},
+                {"start_date": today, "start_time": "09:00:00+09:00"},
+                {"start_date": today, "start_time": "09:00:00:09"},
+                {"start_date": today, "daily": "sometimes"},
+                {"start_date": today, "start_time": "15:00:00", "end_time": "08:00:00"},
+                {"start_date": today, "end_date": oldest},
+                {"start_date": today, "end_date": today + timedelta(days=1)},
+                {"start_date": oldest - timedelta(days=1), "end_date": today},
+                {"start_date": oldest - timedelta(days=1), "end_date": oldest},
+                {"start_date": spring_forward, "start_time": "02:30:00"},
+            ):
+                with self.subTest(data=data), self.assertRaises(ServiceValidationError):
+                    await self.render(**data)
+            render.assert_not_called()
+
+            render.side_effect = [
+                1,
+                self.archive.ArchiveError("No daylight photos were found in this range."),
+                OSError("FFmpeg could not write the video"),
+            ]
+            await self.render(start_date=today)
+            await self.settle()
+            self.assertIn("Exported 1 photo", self.export_notification)
+            for expected in ("No daylight photos", "FFmpeg could not write"):
+                await self.render(start_date=today)
+                await self.settle()
+                self.assertIn("Export failed", self.export_notification)
+                self.assertIn(expected, self.export_notification)
+                self.assertNotIn("Open Custom videos", self.export_notification)
+
+    async def test_slow_export_allows_capture_rejects_overlap_and_unloads(self):
+        started = asyncio.Event()
+        release = Event()
+        cancel_requested = Event()
+
+        def slow_render(archive, start, end, *, daily):
+            self.hass.loop.call_soon_threadsafe(started.set)
+            if not release.wait(8):
+                raise RuntimeError("test did not release export")
+            if cancel_requested.is_set():
+                raise self.archive.ArchiveError("encode stopped")
+            return 1
+
+        entry_id = self.entry.entry_id
+        with (
+            patch.object(
+                self.archive.Archive, "render_range", autospec=True, side_effect=slow_render
+            ) as render,
+            patch.object(
+                self.archive.Archive,
+                "stop_encoding",
+                autospec=True,
+                side_effect=lambda archive: cancel_requested.set(),
+            ),
+        ):
+            unload = None
+            try:
+                await self.render(start_date=self.now.date())
+                await asyncio.wait_for(started.wait(), 3)
+                self.assertIn("Rendering the export", self.export_notification)
+
+                with self.assertRaisesRegex(ServiceValidationError, "already queued or running"):
+                    await self.render(start_date=self.now.date())
+                self.assertIn("Rendering the export", self.export_notification)
+                self.assertEqual(render.call_count, 1)
+
+                self.client._frame_time = 0
+                self.fire_tick()
+                await self.settle()
+                self.assertEqual(self.captures, 2)
+                self.assertEqual(len(self.originals), 2)
+                self.assertIn("Rendering the export", self.export_notification)
+
+                unload = asyncio.create_task(self.hass.config_entries.async_unload(entry_id))
+                await self.settle()
+                self.assertFalse(self.hass.services.has_service("wittcam", "render_timelapse"))
+                self.assertTrue(cancel_requested.is_set())
+                self.assertFalse(unload.done())
+            finally:
+                release.set()
+                if unload is not None:
+                    self.assertTrue(await asyncio.wait_for(unload, 3))
+
+        self.assertIn("Export cancelled because WittCam unloaded", self.export_notification)
+        self.assertNotIn("Open Custom videos", self.export_notification)
+        self.assertTrue(await self.hass.config_entries.async_setup(entry_id))
+        self.assertTrue(self.hass.services.has_service("wittcam", "render_timelapse"))
+        await self.settle()
 
     async def test_camera_setting_services_only_write_the_selected_field(self):
         for field in ("brightness", "contrast", "saturation"):
