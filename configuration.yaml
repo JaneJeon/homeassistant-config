@@ -49,6 +49,7 @@ prometheus:
       # exported, so Grafana can show when the Zigbee bridge was disconnected.
       - sensor.zigbee2mqtt_bridge_*
 
-# Local Ecowitt HP10 camera and image controls.
+# WittCam app preview, image controls and time-lapse exports.
 wittcam:
-  host: 192.168.88.233
+  host: 894a6dc5-wittcam:8098
+  api_token: !secret wittcam_api_token

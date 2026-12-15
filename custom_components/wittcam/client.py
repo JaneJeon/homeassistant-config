@@ -1,163 +1,157 @@
-"""Local HTTP interface for the Ecowitt HP10 camera."""
+"""Client for the WittCam app's internal API."""
 
 import asyncio
-import json
-from io import BytesIO
 import re
-import time
+from dataclasses import dataclass
+from datetime import datetime
 
 import aiohttp
-from PIL import Image
+from homeassistant.util.dt import parse_datetime
 
-IMAGE_LEVEL_FIELDS = ("brightness", "contrast", "saturation")
-RESOLUTION_LABELS = {
-    13: "UXGA (1600×1200)",
-    12: "SXGA (1280×1024)",
-    10: "XGA (1024×768)",
-    9: "SVGA (800×600)",
-    8: "VGA (640×480)",
-    6: "CIF (400×296)",
-    5: "QVGA (320×240)",
-    3: "HQVGA (240×176)",
-    1: "QQVGA (160×120)",
-}
-_SETTING_CODES = {
-    **{field: ("-2", "-1", "0", "1", "2") for field in IMAGE_LEVEL_FIELDS},
-    "h_mirror": ("0", "1"),
-    "v_flip": ("0", "1"),
-    "resolution": tuple(map(str, RESOLUTION_LABELS)),
-}
-MAX_FRAME = 8 * 1024 * 1024
+from .const import SETTING_VALUES
+
+_TIMEOUT = aiohttp.ClientTimeout(total=20)
+_MAX_FRAME_BYTES = 8 * 1024 * 1024
 
 
-class CameraError(Exception):
-    """The camera did not provide a usable response."""
+class AppError(Exception):
+    """The app could not complete a request."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
-def _check_jpeg(data: bytes) -> None:
-    # Validate once, before the same frame reaches viewers and the archive.
-    try:
-        with Image.open(BytesIO(data), formats=("JPEG",)) as image:
-            if image.width * image.height > 1600 * 1200:
-                raise CameraError("Camera frame exceeds the HP10 resolution limit")
-            image.load()
-    except (OSError, Image.DecompressionBombError) as err:
-        raise CameraError("Camera returned an unreadable JPEG") from err
+@dataclass(frozen=True)
+class ExportStatus:
+    id: str
+    state: str
+    message: str
+    count: int = 0
+
+
+@dataclass(frozen=True)
+class AppStatus:
+    last_capture: datetime | None
+    capture_error: str | None
+    archive_error: str | None
+    export: ExportStatus
 
 
 class WittcamClient:
-    def __init__(self, session, host):
-        self.session = session
-        self.origin = f"http://{host}"
+    def __init__(self, session: aiohttp.ClientSession, host: str, token: str) -> None:
+        self._session = session
+        self._origin = f"http://{host}"
+        self._headers = {"Authorization": f"Bearer {token}"}
         self._settings_lock = asyncio.Lock()
-        self._snapshot_task = None
-        self._frame = None
-        self._frame_time = 0
-        self._listeners = set()
-        self.available = True
-
-    def listen(self, callback):
-        self._listeners.add(callback)
-        return lambda: self._listeners.discard(callback)
-
-    def _notify(self, available):
-        self.available = available
-        for callback in tuple(self._listeners):
-            callback(available)
+        self._status_lock = asyncio.Lock()
 
     async def _request(self, method, path, **kwargs):
         try:
-            async with self.session.request(
+            async with self._session.request(
                 method,
-                self.origin + path,
-                timeout=aiohttp.ClientTimeout(total=20),
+                self._origin + path,
+                timeout=_TIMEOUT,
                 allow_redirects=False,
+                headers=self._headers,
                 **kwargs,
             ) as response:
-                response.raise_for_status()
-                if path == "/capture":
+                if not 200 <= response.status < 300:
+                    message = f"The WittCam app returned HTTP {response.status}."
+                    if response.content_type == "application/json":
+                        error = await response.json()
+                        if isinstance(error, dict) and isinstance(
+                            error.get("error"), str
+                        ):
+                            message = error["error"]
+                    raise AppError(message, response.status)
+
+                if path == "/v1/snapshot":
                     if response.content_type != "image/jpeg":
-                        raise CameraError("Camera did not return a JPEG")
+                        raise AppError("The WittCam app did not return a JPEG.")
                     data = bytearray()
                     async for chunk in response.content.iter_chunked(65536):
                         data.extend(chunk)
-                        if len(data) > MAX_FRAME:
-                            raise CameraError("Camera frame is too large")
-                    data = bytes(data)
-                    if not data.startswith(b"\xff\xd8") or not data.endswith(
-                        b"\xff\xd9"
-                    ):
-                        raise CameraError("Invalid or incomplete camera JPEG")
-                    await asyncio.to_thread(_check_jpeg, data)
-                    return data
-                data = bytearray()
-                async for chunk in response.content.iter_chunked(8192):
-                    data.extend(chunk)
-                    if len(data) > 65536:
-                        raise CameraError("Camera response is too large")
-                if method == "POST":
-                    return None
-                result = json.loads(data)
-                if not isinstance(result, dict):
-                    raise CameraError("Camera returned an invalid response")
-                return result
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as err:
-            raise CameraError(f"Camera request {path} failed: {err}") from err
+                        if len(data) > _MAX_FRAME_BYTES:
+                            raise AppError(
+                                "The WittCam app returned a frame that is too large."
+                            )
+                    if not data:
+                        raise AppError("The WittCam app returned an empty frame.")
+                    return bytes(data)
 
-    async def async_mac(self):
-        data = await self._request("GET", "/get_ws_settings")
-        mac = str(data.get("sta_mac", "")).replace("-", ":").lower()
-        if not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac):
-            raise CameraError("Camera did not report a valid station MAC")
+                data = await response.json()
+                if not isinstance(data, dict):
+                    raise AppError("The WittCam app returned invalid data.")
+                return data
+        except (aiohttp.ClientConnectionError, TimeoutError):
+            raise AppError("Could not reach the WittCam app.") from None
+        except (aiohttp.ClientError, ValueError):
+            raise AppError("The WittCam app returned an invalid response.") from None
+
+    async def async_mac(self) -> str:
+        data = await self._request("GET", "/v1/camera")
+        mac = data.get("mac")
+        if not isinstance(mac, str) or not re.fullmatch(
+            r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac
+        ):
+            raise AppError("The WittCam app did not report a valid camera MAC address.")
         return mac
 
-    async def async_settings(self):
+    async def async_snapshot(self) -> bytes:
+        return await self._request("GET", "/v1/snapshot")
+
+    async def async_settings(self) -> dict[str, int]:
         async with self._settings_lock:
-            return await self._async_read_settings()
+            return self._validated_settings(await self._request("GET", "/v1/settings"))
 
-    async def _async_read_settings(self):
-        data = await self._request("GET", "/get_video_info")
-        result = {}
-        for field, allowed in _SETTING_CODES.items():
-            code = str(data.get(field))
-            if code in allowed:
-                result[field] = int(code)
-        return result
-
-    async def async_set(self, field, value):
-        code = str(value)
-        if type(value) is not int or code not in _SETTING_CODES.get(field, ()):
-            raise ValueError("Invalid camera setting")
+    async def async_set(self, field: str, value: int) -> dict[str, int]:
         async with self._settings_lock:
-            # A lost acknowledgement does not mean the camera rejected the write.
-            try:
-                await self._request("POST", "/set_video_info", json={field: code})
-            except CameraError:
-                pass
-            actual = await self._async_read_settings()
-            if field not in actual:
-                raise CameraError(f"Camera did not report a supported value for {field}")
-            if actual[field] != value:
-                raise CameraError(
-                    f"Camera did not apply {field}; actual value is {actual[field]}"
-                )
-            return actual
+            data = await self._request(
+                "PUT", "/v1/settings", json={"field": field, "value": value}
+            )
+            return self._validated_settings(data)
 
-    async def _capture(self):
+    @staticmethod
+    def _validated_settings(data: dict) -> dict[str, int]:
+        return {
+            field: value
+            for field, value in data.items()
+            if type(value) is int and value in SETTING_VALUES.get(field, ())
+        }
+
+    async def async_status(self) -> AppStatus:
+        async with self._status_lock:
+            data = await self._request("GET", "/v1/status")
         try:
-            frame = await self._request("GET", "/capture")
-            self._frame = frame
-            self._frame_time = time.monotonic()
-            self._notify(True)
-            return frame
-        except BaseException:
-            self._frame = None
-            self._notify(False)
-            raise
+            last_capture = data["last_capture"]
+            if last_capture is not None:
+                last_capture = parse_datetime(last_capture, raise_on_error=True)
+                if last_capture is None or last_capture.utcoffset() is None:
+                    raise ValueError
+            capture_error = data["capture_error"]
+            archive_error = data["archive_error"]
+            if any(
+                value is not None and not isinstance(value, str)
+                for value in (capture_error, archive_error)
+            ):
+                raise ValueError
+            export = ExportStatus(**data["export"])
+            if (
+                not isinstance(export.id, str)
+                or not isinstance(export.message, str)
+                or type(export.count) is not int
+                or export.state
+                not in ("idle", "queued", "running", "complete", "failed")
+            ):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise AppError("The WittCam app returned an invalid status.") from None
+        return AppStatus(last_capture, capture_error, archive_error, export)
 
-    async def async_snapshot(self):
-        if self._frame is not None and time.monotonic() - self._frame_time < 10:
-            return self._frame
-        if self._snapshot_task is None or self._snapshot_task.done():
-            self._snapshot_task = asyncio.create_task(self._capture())
-        return await asyncio.shield(self._snapshot_task)
+    async def async_export(self, fields: dict) -> str:
+        async with self._status_lock:
+            result = await self._request("POST", "/v1/exports", json=fields)
+        if not isinstance(job_id := result.get("id"), str) or not job_id:
+            raise AppError("The WittCam app did not return an export ID.")
+        return job_id

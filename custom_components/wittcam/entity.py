@@ -3,7 +3,7 @@
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .client import CameraError
+from .client import AppError
 
 
 class WittcamSetting(CoordinatorEntity):
@@ -28,7 +28,7 @@ class WittcamSetting(CoordinatorEntity):
     async def async_set_setting(self, value):
         try:
             actual = await self.client.async_set(self.field, value)
-        except CameraError as err:
+        except AppError as err:
             await self.coordinator.async_request_refresh()
             raise HomeAssistantError(str(err)) from err
         self.coordinator.async_set_updated_data(actual)

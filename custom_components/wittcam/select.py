@@ -2,15 +2,14 @@
 
 from homeassistant.components.select import SelectEntity
 
-from .client import RESOLUTION_LABELS
-from .const import DOMAIN
+from .const import RESOLUTION_LABELS
 from .entity import WittcamSetting
 
 _RESOLUTION_CODES = {label: code for code, label in RESOLUTION_LABELS.items()}
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
-    data = hass.data[DOMAIN][entry.entry_id]
+    data = entry.runtime_data
     async_add_entities([WittcamResolution(data, "resolution", "Resolution")])
 
 
