@@ -4,7 +4,7 @@ Open **Cameras → Balcony** for the live picture and camera settings. The previ
 
 ## Daylight recordings
 
-Green saves the original JPEG every five minutes while Home Assistant’s `sun.sun` is above the horizon. It uses the time zone at home, even when you’re traveling. You can close the dashboard. If the sun state is missing or unavailable, Green skips that capture and shows a notification.
+The [WittCam app](https://github.com/JaneJeon/homeassistant-apps/tree/master/wittcam) saves a JPEG every five minutes from sunrise to sunset. It runs independently of Core. **Last capture** on the device shows the latest saved slot. The camera uses Pacific time even when you travel.
 
 Open **Media → My media → WittCam** after midnight for the previous day’s recordings.
 
@@ -35,12 +35,8 @@ data:
   end_time: "10:00:00"
 ```
 
-## Original photos
+## Installation and storage
 
-Green keeps today’s JPEGs and the previous 365 local dates under `.storage/wittcam/originals/YYYY-MM-DD` in the Home Assistant configuration directory. Each filename starts with the five-minute slot’s Unix timestamp, followed by its local clock time. Green pauses new captures if the write would leave less than 5 GiB free. Allow for the photos when sizing configuration backups.
+Follow the [archive handoff](https://github.com/JaneJeon/homeassistant-apps/blob/master/wittcam/DOCS.md) before switching an existing installation. The app owns the only connection to the HP10. Home Assistant uses its internal address and the matching `wittcam_api_token` in `secrets.yaml`. Restart Core to load the Python integration. It reuses the camera MAC so existing entities and dashboard controls keep their identities.
 
-On upgrade, Green imports pending JPEGs from `.storage/wittcam/frames`. If two photos in the same slot differ, it keeps both, reports the conflict and uses the copy in `originals` for playback. Existing daily videos and noon photos remain available under their previous rules. Previously deleted originals cannot be recovered from an MP4 at their original quality.
-
-## Installation
-
-The tracked `wittcam.host` setting in `configuration.yaml` points to the HP10’s reserved address. Restart Home Assistant Core after installing or updating the integration. No camera credential is required. Home Assistant manages the image settings. OpenTofu manages the camera’s own capture interval, firmware updates and setup access point.
+The app keeps today’s photos and the previous 365 local dates under `/data/wittcam/originals` in its own container. Include the app in backups. The old `.storage/wittcam` folder is a historical copy and no longer receives new photos.

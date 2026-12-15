@@ -3,13 +3,12 @@
 from homeassistant.components.number import NumberEntity, NumberMode
 from homeassistant.exceptions import HomeAssistantError
 
-from .client import IMAGE_LEVEL_FIELDS
-from .const import DOMAIN
+from .const import IMAGE_LEVEL_FIELDS
 from .entity import WittcamSetting
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
-    data = hass.data[DOMAIN][entry.entry_id]
+    data = entry.runtime_data
     async_add_entities(
         [WittcamNumber(data, field, field.capitalize()) for field in IMAGE_LEVEL_FIELDS]
     )

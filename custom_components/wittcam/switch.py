@@ -2,12 +2,11 @@
 
 from homeassistant.components.switch import SwitchEntity
 
-from .const import DOMAIN
 from .entity import WittcamSetting
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
-    data = hass.data[DOMAIN][entry.entry_id]
+    data = entry.runtime_data
     async_add_entities(
         [
             WittcamOrientation(data, "h_mirror", "Mirror horizontally"),
