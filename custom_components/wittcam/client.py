@@ -3,7 +3,7 @@
 import asyncio
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 
 import aiohttp
 from homeassistant.util.dt import parse_datetime
@@ -149,9 +149,31 @@ class WittcamClient:
             raise AppError("The WittCam app returned an invalid status.") from None
         return AppStatus(last_capture, capture_error, archive_error, export)
 
+    async def async_days(self) -> dict:
+        data = await self._request("GET", "/v1/days")
+        days = data.get("days")
+        if (
+            not isinstance(data.get("timezone"), str)
+            or not data["timezone"]
+            or not isinstance(days, dict)
+        ):
+            raise AppError("The WittCam app returned invalid available days.")
+        try:
+            for day, count in days.items():
+                if (
+                    not isinstance(day, str)
+                    or date.fromisoformat(day).isoformat() != day
+                ):
+                    raise ValueError
+                if type(count) is not int or count <= 0:
+                    raise ValueError
+        except ValueError:
+            raise AppError("The WittCam app returned invalid available days.") from None
+        return {"timezone": data["timezone"], "days": days}
+
     async def async_export(self, fields: dict) -> str:
         async with self._status_lock:
-            result = await self._request("POST", "/v1/exports", json=fields)
+            result = await self._request("POST", "/v1/calendar-exports", json=fields)
         if not isinstance(job_id := result.get("id"), str) or not job_id:
             raise AppError("The WittCam app did not return an export ID.")
         return job_id

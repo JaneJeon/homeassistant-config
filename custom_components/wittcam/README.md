@@ -13,27 +13,29 @@ Open **Media → My media → WittCam** after midnight for the previous day’s 
 
 Green verifies the frame count before replacing a video. If encoding fails, it reports the failure and retries later. The camera can keep taking photos during an encode.
 
-## Watch a particular time or several days
+## Watch a day or a range
 
-Open **Settings → Automations & scenes → Scripts**. Next to **Create a WittCam time-lapse**, open the three-dot menu and choose **Run**.
+Open **Cameras → Balcony**. Under the live preview, **First day** and **Last day** both start on the latest day with daylight photos. Select the first day, then tap the last day in the calendar. Tap the same date twice for a single day. The calendar uses Pacific dates, even if your phone is abroad.
 
-1. Choose the first day. For a single day, leave the last day blank.
-2. Optionally set the start time on the first day and the end time on the last day. Both use Pacific time. For example, Friday at 3 p.m. through Sunday at 10 a.m. includes all of Saturday’s daylight.
-3. Leave **One photo per day** off to watch every available daylight frame. Turn it on to pick the photo nearest noon within each day’s selected hours.
-4. Choose **Run**. You can close the form. Home Assistant sends a notification with the result and a link to **Media → My media → WittCam → Custom**.
+Only dates with daylight photos are selectable. The summary shows the photo count, estimated playback length and any days skipped. For a longer range, **One photo per day** picks each available day’s photo closest to noon.
 
-Each successful export replaces `Latest.mp4`. Save a copy before making another if you want to keep it. Missing frames and days are skipped. An empty range or failed export leaves the previous video intact. Only one custom export can run at a time. Long ranges can take hours on Green.
+Choose **Create time-lapse**. You can leave the dashboard while the video renders. Home Assistant sends a notification when it finishes. Choose **Watch latest time-lapse** to play the video on the dashboard or open **Recordings → Custom → Latest.mp4**.
 
-The script calls `wittcam.render_timelapse`. For example, this action includes daylight photos from the afternoon of one day through the morning of the next.
+A successful export replaces the last custom video. Save a copy first if you want to keep it. A failed export leaves the previous video intact. Only one export can run at a time.
+
+## Set up the dashboard
+
+Install WittCam 1.1.0 or later before updating the integration. Add `/local/wittcam-calendar.js` as a JavaScript module in the dashboard resources and put this card below the camera. Use the device’s **Last capture** entity if its ID differs.
 
 ```yaml
-action: wittcam.render_timelapse
-data:
-  start_date: "2026-12-13"
-  start_time: "15:00:00"
-  end_date: "2026-12-14"
-  end_time: "10:00:00"
+type: custom:wittcam-calendar
+entity: sensor.balcony_wittcam_last_capture
+grid_options:
+  columns: 12
+  rows: auto
 ```
+
+The card calls `wittcam.available_days` and `wittcam.render_timelapse` through Home Assistant. The latter requires both `start_date` and `end_date` as YYYY-MM-DD dates. The optional `daily` flag defaults to false. The calendar replaces the old script and its time fields.
 
 ## Installation and storage
 

@@ -66,4 +66,6 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
       - run: npm ci
+      - name: WittCam calendar from a different time zone
+        run: TZ=Asia/Seoul node --test tools/test_wittcam_calendar.cjs
       - run: npm run lint
