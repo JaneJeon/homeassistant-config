@@ -33,5 +33,5 @@ template:
              or is_state('binary_sensor.0xf4b3b1fffe6c1691_occupancy', 'on')
              or (trigger.id != 'startup' and
                  phones | selectattr('state', 'eq', 'home')
-                        | selectattr('last_updated', 'gt', as_datetime(cutoff))
+                        | selectattr('last_reported', 'gt', as_datetime(cutoff))
                         | list | count > 0) }}
