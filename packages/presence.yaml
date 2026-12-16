@@ -1,0 +1,37 @@
+# A Mobile App tracker can restore yesterday's "home" with a fresh timestamp
+# when Core starts. Count only subsequent reports, and expire a silent phone.
+template:
+  - triggers:
+      - trigger: homeassistant
+        event: start
+        id: startup
+      - trigger: state
+        entity_id:
+          - device_tracker.janes_iphone_17_pro_max
+          - device_tracker.young_junyi_iphone
+          - device_tracker.jeongwoon_s_z_flip_phone
+          - binary_sensor.iphone_wi_fi
+          - binary_sensor.0xf4b3b1fffe6c1691_occupancy
+      - trigger: time_pattern
+        minutes: "/1"
+    binary_sensor:
+      - name: Apartment
+        unique_id: apartment_presence
+        default_entity_id: binary_sensor.apartment_presence
+        device_class: occupancy
+        attributes:
+          started_at: >-
+            {{ now().timestamp() if trigger.id == 'startup'
+               else this.attributes.get('started_at', now().timestamp()) }}
+        state: >-
+          {% set since = this.attributes.get('started_at', now().timestamp()) | float %}
+          {% set cutoff = [since, now().timestamp() - 3600] | max %}
+          {% set phones = expand('device_tracker.janes_iphone_17_pro_max',
+                                 'device_tracker.young_junyi_iphone',
+                                 'device_tracker.jeongwoon_s_z_flip_phone') %}
+          {{ is_state('binary_sensor.iphone_wi_fi', 'on')
+             or is_state('binary_sensor.0xf4b3b1fffe6c1691_occupancy', 'on')
+             or (trigger.id != 'startup' and
+                 phones | selectattr('state', 'eq', 'home')
+                        | selectattr('last_updated', 'gt', as_datetime(cutoff))
+                        | list | count > 0) }}

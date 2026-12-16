@@ -69,6 +69,9 @@ script:
           front_pct: "{{ [(share * front_ceiling / 100) | round(0) | int, 1] | max }}"
       - if:
           - condition: state
+            entity_id: binary_sensor.apartment_presence
+            state: "on"
+          - condition: state
             entity_id: light.living_room_living_room_light_back_corner
             state: "on"
         then:
@@ -80,6 +83,9 @@ script:
               brightness_pct: "{{ back_pct }}"
               transition: "{{ fade }}"
       - if:
+          - condition: state
+            entity_id: binary_sensor.apartment_presence
+            state: "on"
           - condition: state
             entity_id: light.living_room_living_room_light_front_corner
             state: "on"
@@ -109,6 +115,9 @@ template:
           - action: switch.turn_off
             target:
               entity_id: switch.adaptive_lighting_adapt_brightness_living_room
+          - condition: state
+            entity_id: binary_sensor.apartment_presence
+            state: "on"
           # Apply now rather than at the next pass, up to 5 minutes away.
           - action: adaptive_lighting.apply
             continue_on_error: true
@@ -130,6 +139,9 @@ template:
               entity_id:
                 - switch.adaptive_lighting_adapt_brightness_bedroom
                 - switch.adaptive_lighting_adapt_brightness_living_room
+          - condition: state
+            entity_id: binary_sensor.apartment_presence
+            state: "on"
           # Off means work: every lamp that is on goes to its ceiling. The
           # bedroom lower lamp is left alone.
           - if:

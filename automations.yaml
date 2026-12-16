@@ -78,6 +78,10 @@
     zone: zone.home
   conditions: []
   actions:
+  # The tracker can enter before the household presence sensor updates.
+  - wait_template: "{{ is_state('binary_sensor.apartment_presence', 'on') }}"
+    timeout: '00:00:30'
+    continue_on_timeout: false
   - action: scene.turn_on
     metadata: {}
     target:
@@ -193,6 +197,13 @@
     after: 08:00:00
     before: 00:00:00
   actions:
+  # The bed sensor can be the first evidence of occupancy.
+  - wait_template: "{{ is_state('binary_sensor.apartment_presence', 'on') }}"
+    timeout: '00:00:05'
+    continue_on_timeout: false
+  - condition: state
+    entity_id: binary_sensor.0xf4b3b1fffe6c1691_occupancy
+    state: 'on'
   - type: turn_on
     device_id: ec5df59a5b5cacada7df472aca0f162b
     entity_id: 2bdffc80ddd7f15c20d3e3f93dd99f62
@@ -369,6 +380,9 @@
     platform: state
   conditions:
   - condition: state
+    entity_id: binary_sensor.apartment_presence
+    state: 'on'
+  - condition: state
     entity_id: input_boolean.zoom_mode
     state: 'off'
   - condition: template
@@ -471,11 +485,14 @@
   mode: single
 - id: '1783926323927'
   alias: Automatically turn on lights in the morning
-  description: Turn on all lights at 8 AM every day
+  description: Run Lights On at 8 AM when someone is home.
   triggers:
   - platform: time
     at: 08:00:00
-  conditions: []
+  conditions:
+  - condition: state
+    entity_id: binary_sensor.apartment_presence
+    state: 'on'
   actions:
   - action: scene.turn_on
     metadata: {}
@@ -648,6 +665,9 @@
       conditions:
       - condition: trigger
         id: 'on'
+      - condition: state
+        entity_id: binary_sensor.apartment_presence
+        state: 'on'
       sequence:
       - action: scene.create
         alias: Snapshot all four lights so OFF can restore them
@@ -665,6 +685,9 @@
           transition: 2
         target:
           entity_id: '{{ zoom_lights_off }}'
+      - condition: state
+        entity_id: binary_sensor.apartment_presence
+        state: 'on'
       - action: light.turn_on
         alias: 'Front corner becomes the key light: full brightness, neutral white'
         continue_on_error: true
@@ -682,6 +705,11 @@
       - condition: state
         entity_id: input_boolean.zoom_mode
         state: 'on'
+      - condition: state
+        entity_id: binary_sensor.apartment_presence
+        state: 'on'
+      - condition: template
+        value_template: "{{ expand('scene.zoom_mode_restore') | count > 0 }}"
       sequence:
       - action: light.turn_on
         continue_on_error: true
@@ -697,46 +725,66 @@
       - condition: trigger
         id: 'off'
       sequence:
-      - action: scene.turn_on
-        alias: Restore the pre-zoom on/off, brightness and colour
-        continue_on_error: true
-        data:
-          transition: 2
-        target:
-          entity_id: scene.zoom_mode_restore
       - if:
         - condition: state
-          entity_id: switch.evening_dimming
+          entity_id: binary_sensor.apartment_presence
           state: 'on'
+        - condition: template
+          value_template: "{{ expand('scene.zoom_mode_restore') | count > 0 }}"
         then:
-        - action: script.living_room_brightness
-          alias: Put the living room lamps back on the sun's curve
+        - action: scene.turn_on
+          alias: Restore the pre-zoom on/off, brightness and colour
           continue_on_error: true
           data:
-            level: '{{ state_attr(''switch.adaptive_lighting_living_room'',''brightness_pct'')
-              | float(100) }}'
             transition: 2
+          target:
+            entity_id: scene.zoom_mode_restore
+        - if:
+          - condition: state
+            entity_id: switch.evening_dimming
+            state: 'on'
+          then:
+          - action: script.living_room_brightness
+            alias: Put the living room lamps back on the sun's curve
+            continue_on_error: true
+            data:
+              level: '{{ state_attr(''switch.adaptive_lighting_living_room'',''brightness_pct'')
+                | float(100) }}'
+              transition: 2
+      - if:
+        - condition: template
+          value_template: "{{ expand('scene.zoom_mode_restore') | count > 0 }}"
+        then:
+        - action: scene.delete
+          continue_on_error: true
+          target:
+            entity_id: scene.zoom_mode_restore
       - action: switch.turn_on
         alias: Hand the Bedroom bulbs back to Adaptive Lighting
         target:
           entity_id: switch.adaptive_lighting_adapt_color_bedroom
-      - action: adaptive_lighting.apply
-        alias: Re-apply Adaptive Lighting now instead of waiting for the 5 minute
-          interval
-        continue_on_error: true
-        data:
-          adapt_brightness: false
-          adapt_color: true
-          entity_id: switch.adaptive_lighting_bedroom
-          transition: 2
-          turn_on_lights: false
-      - action: automation.trigger
-        alias: Re-apply the Living Room warm-end correction now
-        continue_on_error: true
-        data:
-          skip_condition: false
-        target:
-          entity_id: automation.living_room_warm_end_color_correction
+      - if:
+        - condition: state
+          entity_id: binary_sensor.apartment_presence
+          state: 'on'
+        then:
+        - action: adaptive_lighting.apply
+          alias: Re-apply Adaptive Lighting now instead of waiting for the 5 minute
+            interval
+          continue_on_error: true
+          data:
+            adapt_brightness: false
+            adapt_color: true
+            entity_id: switch.adaptive_lighting_bedroom
+            transition: 2
+            turn_on_lights: false
+        - action: automation.trigger
+          alias: Re-apply the Living Room warm-end correction now
+          continue_on_error: true
+          data:
+            skip_condition: false
+          target:
+            entity_id: automation.living_room_warm_end_color_correction
   max: 5
   mode: queued
   variables:
