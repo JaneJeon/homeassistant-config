@@ -20,10 +20,17 @@ class WittcamCalendar extends HTMLElement {
     this.shadowRoot.innerHTML = `
       <style>
         :host {display:block; --accent:var(--primary-color); --muted:var(--secondary-text-color); --line:var(--divider-color)}
-        ha-card {display:block; padding:16px; color:var(--primary-text-color); font-size:14px}
+        .actions {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--grid-card-gap,8px)}
+        .actions button,.actions a {display:flex; align-items:center; justify-content:center; gap:8px; width:100%; min-height:52px; box-sizing:border-box; font-size:14px; font-weight:500; color:var(--primary-text-color); border:0; border-radius:var(--ha-card-border-radius,12px); text-decoration:none}
+        ha-icon {color:var(--accent); --mdc-icon-size:22px}
+        dialog {box-sizing:border-box; width:min(440px,calc(100% - 24px)); max-width:none; max-height:calc(100dvh - 32px); overflow:auto; overscroll-behavior:contain; border:0; border-radius:20px; padding:0 20px 20px; background:var(--card-background-color,#fff); color:var(--primary-text-color); font:inherit; font-size:14px; box-shadow:0 8px 32px #0003}
+        dialog::backdrop {background:rgb(0 0 0 / .5)}
+        header {position:sticky; top:0; background:inherit; z-index:1; padding-top:8px}
+        #close {display:grid;place-items:center;border:0;width:44px;margin-right:-8px}
+        #close ha-icon {color:inherit}
+        @media (max-width:360px) {dialog {padding-inline:12px} .actions button,.actions a {gap:4px}}
         header,nav,.row {display:flex; align-items:center; gap:8px; justify-content:space-between}
         h2 {font-size:18px; font-weight:500; margin:0}
-        a {text-decoration:none; color:var(--accent); font-weight:500; padding:8px 0}
         button, input {font:inherit; cursor:pointer; accent-color:var(--accent)}
         button {background:transparent;min-height:44px; color:inherit; border:1px solid var(--line);border-radius:12px;padding:8px; font-weight:500}
         button:focus-visible,a:focus-visible {outline:2px solid var(--accent);outline-offset:1px}
@@ -52,8 +59,15 @@ class WittcamCalendar extends HTMLElement {
         video {display:block;width:100%;max-height:60vh;background:#000;border-radius:10px;margin-top:12px}
         #retry {margin-top:8px}
       </style>
-      <ha-card>
-        <header><h2>Time-lapse</h2><a href="${folder}">Recordings ↗</a></header>
+      <div class="actions">
+        <ha-card><button id="open" aria-haspopup="dialog" aria-controls="dialog"><ha-icon icon="mdi:timelapse" aria-hidden="true"></ha-icon>Time-lapse</button></ha-card>
+        <ha-card><a href="${folder}"><ha-icon icon="mdi:movie-open-play-outline" aria-hidden="true"></ha-icon>Recordings</a></ha-card>
+      </div>
+      <dialog id="dialog" aria-labelledby="title" aria-describedby="zone">
+        <header>
+          <h2 id="title" tabindex="-1" autofocus>Time-lapse</h2>
+          <button id="close" aria-label="Close time-lapse"><ha-icon icon="mdi:close" aria-hidden="true"></ha-icon></button>
+        </header>
         <small id="zone"></small>
         <div id="range" hidden>
           <div class="row">
@@ -77,8 +91,41 @@ class WittcamCalendar extends HTMLElement {
         <button id="retry" hidden>Reload dates</button>
         <button id="watch" hidden>Watch latest time-lapse</button>
         <video controls playsinline hidden></video>
-      </ha-card>`;
+      </dialog>`;
     this.$ = (selector) => this.shadowRoot.querySelector(selector);
+    const dialog = this.$("#dialog");
+    this.$("#open").onclick = () => {
+      dialog.showModal();
+      dialog.scrollTop = 0;
+      this.load();
+    };
+    this.$("#close").onclick = () => dialog.close();
+    // A drag that starts in the calendar or video shouldn't dismiss the dialog.
+    const outside = (event) => {
+      const rect = dialog.getBoundingClientRect();
+      return (
+        event.target === dialog &&
+        (event.clientX < rect.left ||
+          event.clientX > rect.right ||
+          event.clientY < rect.top ||
+          event.clientY > rect.bottom)
+      );
+    };
+    let backdrop = false;
+    dialog.onpointerdown = (event) => {
+      backdrop = outside(event);
+    };
+    dialog.onclick = (event) => {
+      if (backdrop && outside(event)) dialog.close();
+      backdrop = false;
+    };
+    dialog.onclose = () => {
+      if (dialog.open) return;
+      this.revision++;
+      this.editing = null;
+      this.clearVideo();
+      if (this.isConnected) this.$("#open").focus({ preventScroll: true });
+    };
     this.$("#start").onclick = () => this.toggle("start");
     this.$("#end").onclick = () => this.toggle("end");
     this.$("#prev").onclick = () => this.move(-1);
@@ -98,17 +145,15 @@ class WittcamCalendar extends HTMLElement {
       this.draw();
       this.$("#end").focus({ preventScroll: true });
     };
-    this.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && this.editing) this.toggle(this.editing);
-    });
     this.$("#daily").onchange = () => this.draw();
     this.$("#make").onclick = () => this.submit();
     this.$("#retry").onclick = () => this.load();
     this.$("#watch").onclick = () => this.watch();
     this.onVisible = () => {
-      if (!document.hidden) this.load();
+      if (!document.hidden && dialog.open) this.load();
     };
     this.revision = 0;
+    this.playbackRequest = 0;
   }
   setConfig(config) {
     if (!config.entity)
@@ -128,7 +173,7 @@ class WittcamCalendar extends HTMLElement {
     document.removeEventListener("visibilitychange", this.onVisible);
     this.revision++;
     this.bound = false;
-    this.$("video").pause();
+    if (this.$("#dialog").open) this.$("#dialog").close();
   }
   sync() {
     if (!this.ha || !this.entity || !this.isConnected) return;
@@ -149,6 +194,7 @@ class WittcamCalendar extends HTMLElement {
     const a = sensor?.attributes;
     if (this.pending && a?.export_id === this.pending) this.pending = null;
     if (this.playing && this.playing !== a?.export_id) this.clearVideo();
+    if (!this.$("#dialog").open) return;
     if (refresh) this.load();
     else this.draw();
   }
@@ -333,11 +379,16 @@ class WittcamCalendar extends HTMLElement {
       ready && offline
         ? "Waiting for WittCam to reconnect…"
         : this.busy
-          ? "You can leave this page. Home Assistant will notify you."
+          ? "You can close this dialog. Home Assistant will notify you."
           : a?.export_state === "failed"
             ? a.export_message.split("\n")[0]
             : "";
-    this.$("#error").textContent = this.error || "";
+    this.$("#error").textContent = [this.submissionError, this.error]
+      .filter(Boolean)
+      .join(" ");
+    this.$("#watch").textContent = this.submissionError
+      ? "Watch previous time-lapse"
+      : "Watch latest time-lapse";
     this.$("#watch").hidden =
       offline ||
       !!this.busy ||
@@ -345,6 +396,7 @@ class WittcamCalendar extends HTMLElement {
       !!this.playing;
   }
   clearVideo() {
+    this.playbackRequest++;
     const video = this.$("video");
     video.onerror = null;
     video.hidden = true;
@@ -355,18 +407,20 @@ class WittcamCalendar extends HTMLElement {
   async watch() {
     this.error = "";
     const id = this.sensor.attributes.export_id;
+    const request = ++this.playbackRequest;
+    const current = () =>
+      request === this.playbackRequest &&
+      id === this.sensor?.attributes.export_id &&
+      this.$("#dialog").open &&
+      this.isConnected &&
+      !this.busy;
     try {
       const { url } = await this.ha.callWS({
         type: "media_source/resolve_media",
         media_content_id:
           "media-source://media_source/local/WittCam/Custom/Latest.mp4",
       });
-      if (
-        this.busy ||
-        id !== this.sensor?.attributes.export_id ||
-        !this.isConnected
-      )
-        return;
+      if (!current()) return;
       const video = this.$("video");
       this.playing = id;
       video.onerror = () => {
@@ -383,6 +437,7 @@ class WittcamCalendar extends HTMLElement {
         /* Native controls remain available on mobile. */
       });
     } catch {
+      if (!current()) return;
       this.error = "Couldn’t open the video. Try Recordings → Custom.";
       this.draw();
     }
@@ -390,6 +445,7 @@ class WittcamCalendar extends HTMLElement {
   async submit() {
     if (this.busy || this.$("#make").disabled) return;
     this.error = "";
+    this.submissionError = "";
     this.sending = true;
     this.editing = null;
     this.draw();
@@ -406,14 +462,15 @@ class WittcamCalendar extends HTMLElement {
         setTimeout(() => {
           if (this.pending !== id) return;
           this.pending = null;
-          this.error =
+          this.submissionError =
             "The app hasn’t confirmed the result. Check Home Assistant notifications.";
           this.draw();
         }, 45000);
       }
     } catch (error) {
-      await this.load();
-      this.error = error.message || "Couldn’t start the time-lapse. Try again.";
+      if (this.$("#dialog").open) await this.load();
+      this.submissionError =
+        error.message || "Couldn’t start the time-lapse. Try again.";
     } finally {
       this.sending = false;
       this.draw();
