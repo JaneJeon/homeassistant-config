@@ -24,3 +24,16 @@ class WittcamLastCapture(CoordinatorEntity, SensorEntity):
     def native_value(self):
         status = self.coordinator.data
         return status.last_capture if status else None
+
+    @property
+    def extra_state_attributes(self):
+        status = self.coordinator.data
+        if status is None:
+            return {}
+        export = status.export
+        return {
+            "export_id": export.id,
+            "export_state": export.state,
+            "export_count": export.count,
+            "export_message": export.message,
+        }

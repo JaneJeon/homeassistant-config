@@ -1,10 +1,10 @@
 """Submit export requests and display the app's progress."""
 
-from datetime import datetime, time
+from datetime import datetime
 
 import voluptuous as vol
 from homeassistant.components import persistent_notification
-from homeassistant.core import HomeAssistant, ServiceCall, callback
+from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 
@@ -12,6 +12,7 @@ from .client import AppError, AppStatus, ExportStatus, WittcamClient
 from .const import DOMAIN
 
 SERVICE_RENDER_TIMELAPSE = "render_timelapse"
+SERVICE_AVAILABLE_DAYS = "available_days"
 _EXPORT_NOTIFICATION = "wittcam_export"
 _TIMELAPSE_NOTIFICATION = "wittcam_timelapse"
 _OPEN_CUSTOM_VIDEOS = (
@@ -28,23 +29,13 @@ def _date_field(value: object) -> str:
     return day.isoformat()
 
 
-def _time_field(value: object) -> str:
-    if isinstance(value, str) and value.count(":") > 2:
-        raise vol.Invalid("Enter a local time such as 09:00:00 without a timezone.")
-    clock = cv.time(value)
-    if clock.tzinfo is not None:
-        raise vol.Invalid("Enter a local time without a timezone.")
-    return clock.isoformat(timespec="seconds")
-
-
 _FIELDS = vol.Schema(
     {
         vol.Required("start_date"): _date_field,
-        vol.Optional("end_date"): _date_field,
-        vol.Optional("start_time", default=time.min): _time_field,
-        vol.Optional("end_time", default=time(23, 59, 59)): _time_field,
+        vol.Required("end_date"): _date_field,
         vol.Optional("daily", default=False): cv.boolean,
-    }
+    },
+    extra=vol.PREVENT_EXTRA,
 )
 
 
@@ -60,10 +51,28 @@ class WittcamNotifications:
     @callback
     def async_register(self) -> None:
         self.hass.services.async_register(
-            DOMAIN, SERVICE_RENDER_TIMELAPSE, self.async_submit, schema=_FIELDS
+            DOMAIN,
+            SERVICE_RENDER_TIMELAPSE,
+            self.async_submit,
+            schema=_FIELDS,
+            supports_response=SupportsResponse.OPTIONAL,
         )
 
-    async def async_submit(self, call: ServiceCall) -> None:
+        self.hass.services.async_register(
+            DOMAIN,
+            SERVICE_AVAILABLE_DAYS,
+            self.async_available_days,
+            schema=vol.Schema({}, extra=vol.PREVENT_EXTRA),
+            supports_response=SupportsResponse.ONLY,
+        )
+
+    async def async_available_days(self, call: ServiceCall) -> dict:
+        try:
+            return await self.client.async_days()
+        except AppError as err:
+            raise HomeAssistantError(str(err)) from err
+
+    async def async_submit(self, call: ServiceCall) -> dict:
         try:
             job_id = await self.client.async_export(dict(call.data))
         except AppError as err:
@@ -73,6 +82,7 @@ class WittcamNotifications:
 
         self._last_export = ExportStatus(job_id, "queued", "Export queued.")
         self._async_notify_export(self._last_export.message)
+        return {"id": job_id}
 
     @callback
     def async_show_status(self, status: AppStatus) -> None:

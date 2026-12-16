@@ -1,4 +1,4 @@
-"""Run the integration and existing export script against an authenticated app API."""
+"""Run the integration and calendar actions against an authenticated app API."""
 
 import asyncio
 import json
@@ -23,8 +23,8 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry, entity_registry
 from homeassistant.util.yaml import Secrets, load_yaml
 import orjson
+import voluptuous as vol
 
-import yaml
 
 REPO = Path("/repo")
 TOKEN = "wittcam-test-token"
@@ -66,6 +66,7 @@ class FakeWittcamApp:
         self.exports = []
         self.requests = []
         self.invalid = None
+        self.days = {"timezone": "America/Los_Angeles", "days": {"2026-06-12": 3}}
 
     async def async_start(self):
         @web.middleware
@@ -87,7 +88,8 @@ class FakeWittcamApp:
                 web.put("/v1/settings", self.put_setting),
                 web.get("/v1/snapshot", self.snapshot),
                 web.get("/v1/status", self.get_status),
-                web.post("/v1/exports", self.submit),
+                web.get("/v1/days", self.get_days),
+                web.post("/v1/calendar-exports", self.submit),
             ]
         )
         self.runner = web.AppRunner(app)
@@ -119,6 +121,9 @@ class FakeWittcamApp:
 
     async def get_status(self, request):
         return web.json_response(self.status)
+
+    async def get_days(self, request):
+        return web.json_response(self.days)
 
     async def submit(self, request):
         if self.status["export"]["state"] in ("queued", "running"):
@@ -165,7 +170,6 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         )
         (self.root / "secrets.yaml").write_text(f"wittcam_api_token: {TOKEN}\n")
         self.config = load_yaml(str(config_file), Secrets(str(self.root)))
-        self.config.update(yaml.safe_load((REPO / "packages/wittcam.yaml").read_text()))
 
         resolver = ThreadedResolver()
         self.addAsyncCleanup(resolver.close)
@@ -219,7 +223,14 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         return notices.get(notification_id, {}).get("message", "")
 
     async def service(self, domain, service, **fields):
-        await self.hass.services.async_call(domain, service, fields, blocking=True)
+        return await self.hass.services.async_call(
+            domain, service, fields, blocking=True
+        )
+
+    async def response_service(self, service, **fields):
+        return await self.hass.services.async_call(
+            "wittcam", service, fields, blocking=True, return_response=True
+        )
 
     async def wait_for_entry(self, state):
         async with asyncio.timeout(20):
@@ -288,14 +299,15 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         entry_id = self.entry.entry_id
         self.assertTrue(await self.hass.config_entries.async_unload(entry_id))
         self.assertFalse(self.hass.services.has_service("wittcam", "render_timelapse"))
+        self.assertFalse(self.hass.services.has_service("wittcam", "available_days"))
         self.assertTrue(await self.hass.config_entries.async_setup(entry_id))
         self.assertTrue(self.hass.services.has_service("wittcam", "render_timelapse"))
 
-    async def test_existing_script_tracks_running_complete_and_failed_exports(self):
+    async def test_services_track_running_complete_and_failed_exports(self):
         await self.start_core()
-        await self.service(
-            "script",
-            "wittcam_timelapse",
+        self.assertEqual(await self.response_service("available_days"), self.app.days)
+        result = await self.response_service(
+            "render_timelapse",
             start_date="2026-06-12",
             end_date="2026-06-14",
             daily=True,
@@ -306,21 +318,35 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
                 {
                     "start_date": "2026-06-12",
                     "end_date": "2026-06-14",
-                    "start_time": "00:00:00",
-                    "end_time": "23:59:59",
                     "daily": True,
                 }
             ],
         )
+        self.assertEqual(result, {"id": "1"})
         self.assertIn("Export queued", self.notification("wittcam_export"))
         with self.assertRaisesRegex(
             ServiceValidationError, "already queued or running"
         ):
-            await self.service("wittcam", "render_timelapse", start_date="2026-06-12")
+            await self.service(
+                "wittcam",
+                "render_timelapse",
+                start_date="2026-06-12",
+                end_date="2026-06-12",
+            )
 
         self.app.export_status("running", "Rendering the export.")
         await self.status_poll()
         self.assertEqual(self.notification("wittcam_export"), "Rendering the export.")
+        attrs = self.hass.states.get("sensor.wittcam_last_capture").attributes
+        self.assertEqual(
+            (
+                attrs["export_id"],
+                attrs["export_state"],
+                attrs["export_count"],
+                attrs["export_message"],
+            ),
+            ("1", "running", 0, "Rendering the export."),
+        )
 
         # Core can restart while the app continues working on the export.
         await self.stop_core()
@@ -339,15 +365,41 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
                 end_date="2026-06-12",
             )
         await self.service(
-            "wittcam", "render_timelapse", start_date="2026-06-14", start_time="07:30"
+            "wittcam",
+            "render_timelapse",
+            start_date="2026-06-14",
+            end_date="2026-06-14",
         )
-        self.assertEqual(self.app.exports[-1]["start_time"], "07:30:00")
         self.assertFalse(self.app.exports[-1]["daily"])
         self.app.export_status(
             "failed", "Export failed. No daylight photos were found."
         )
         await self.status_poll()
         self.assertIn("No daylight photos", self.notification("wittcam_export"))
+
+        for fields in (
+            {"start_date": "2026-06-14"},
+            {
+                "start_date": "2026-06-14",
+                "end_date": "2026-06-14",
+                "start_time": "07:30",
+            },
+        ):
+            with self.assertRaises(vol.Invalid):
+                await self.service("wittcam", "render_timelapse", **fields)
+        with self.assertRaises(vol.Invalid):
+            await self.response_service("available_days", extra=True)
+        for days in (
+            {"2026-6-12": 1},
+            {"2026-02-30": 1},
+            {"2026-06-12": 0},
+            {"2026-06-12": True},
+        ):
+            self.app.days["days"] = days
+            with self.assertRaisesRegex(HomeAssistantError, "invalid available days"):
+                await self.response_service("available_days")
+        self.app.days["days"] = {}
+        self.assertEqual((await self.response_service("available_days"))["days"], {})
 
         self.assertFalse((self.root / ".storage/wittcam").exists())
         self.assertNotIn(("GET", "/v1/snapshot"), self.app.requests)
@@ -426,7 +478,12 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dict(self.entry.data), {})
         self.assertEqual(self.hass.states.get("camera.garden").state, "unavailable")
         with self.assertRaisesRegex(HomeAssistantError, "app is offline"):
-            await self.service("wittcam", "render_timelapse", start_date="2026-06-12")
+            await self.service(
+                "wittcam",
+                "render_timelapse",
+                start_date="2026-06-12",
+                end_date="2026-06-12",
+            )
 
         self.app.offline = False
         await self.wait_for_entry(ConfigEntryState.LOADED)
