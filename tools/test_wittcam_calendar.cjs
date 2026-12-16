@@ -128,3 +128,88 @@ test("one day, moving the first day forward, expiry and empty archive", async ()
   assert.ok(card.$("#range").hidden);
   assert.match(card.$("#zone").textContent, /No daylight photos/);
 });
+
+test("the dialog loads on demand and ignores late playback after closing", async () => {
+  const { card, archive } = fixture();
+  const dialog = card.$("#dialog");
+  const opener = card.$("#open");
+  const video = card.$("video");
+  let reads = 0,
+    focus = false,
+    resolve;
+  card.isConnected = true;
+  card.ha.states = { camera_status: card.sensor };
+  card.ha.callWS = async (request) => {
+    if (request.type === "media_source/resolve_media")
+      return new Promise((done) => {
+        resolve = done;
+      });
+    reads++;
+    return { response: archive };
+  };
+  card.setConfig({ entity: "camera_status" });
+  assert.equal(reads, 0);
+  dialog.showModal = () => {
+    dialog.open = true;
+  };
+  dialog.close = () => {
+    dialog.open = false;
+    dialog.onclose();
+  };
+  opener.focus = () => {
+    focus = true;
+  };
+  opener.onclick();
+  await new Promise(setImmediate);
+  assert.equal(reads, 1);
+  assert.equal(card.end, last);
+  card.toggle("start");
+  const play = card.watch();
+  card.$("#close").onclick();
+  assert.equal(card.editing, null);
+  assert.ok(focus);
+  opener.onclick();
+  resolve({ url: "/media/old.mp4" });
+  await play;
+  assert.equal(video.src, undefined);
+  assert.ok(video.hidden);
+  assert.equal(reads, 2);
+});
+
+test("reopening retains rejected exports but discards obsolete playback errors", async () => {
+  const { card, archive } = fixture();
+  const dialog = card.$("#dialog");
+  dialog.showModal = () => {
+    dialog.open = true;
+  };
+  dialog.close = () => {
+    dialog.open = false;
+    dialog.onclose();
+  };
+  card.isConnected = true;
+  let reject;
+  card.ha.callWS = async (req) =>
+    req.service === "available_days"
+      ? { response: archive }
+      : new Promise((_, fail) => {
+          reject = fail;
+        });
+  const open = async () => {
+    card.$("#open").onclick();
+    await new Promise(setImmediate);
+  };
+  await open();
+  const job = card.submit();
+  dialog.close();
+  reject(new Error("Export denied"));
+  await job;
+  await open();
+  assert.match(card.$("#error").textContent, /Export denied/);
+  assert.equal(card.$("#watch").textContent, "Watch previous time-lapse");
+  const play = card.watch();
+  dialog.close();
+  await open();
+  reject(new Error("Expired URL"));
+  await play;
+  assert.equal(card.$("#error").textContent, "Export denied");
+});
