@@ -26,6 +26,7 @@ fixture = importlib.util.module_from_spec(spec); spec.loader.exec_module(fixture
 
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
+from homeassistant.components.backup import Folder
 from homeassistant.components.backup.manager import BackupManagerState
 from homeassistant.helpers.entity_platform import EntityPlatform
 from homeassistant.helpers import entity_registry, device_registry
@@ -35,7 +36,7 @@ from custom_components.native_snapshot_backups import sensor
 
 AGENT = 'backblaze_b2.selected'
 
-def archive_for(backup_id, date, flaw=None, victoria=False):
+def archive_for(backup_id, date, flaw=None, apps=()):
     old_add = fixture.add
     def add(tar, name, value, kind=None):
         if name == 'backup.json':
@@ -43,12 +44,12 @@ def archive_for(backup_id, date, flaw=None, victoria=False):
             value = json.dumps(data).encode()
         return old_add(tar, name, value, kind)
     fixture.add = add
-    try: return fixture.make(flaw=flaw, victoria=victoria)
+    try: return fixture.make(flaw=flaw, apps=apps)
     finally: fixture.add = old_add
 
 
-def backup(backup_id, date='2026-10-30T12:00:00Z', slugs=None, automatic=True, included=True, agents=None):
-    return SimpleNamespace(backup_id=backup_id, date=date, addons=[SimpleNamespace(slug=x) for x in (slugs if slugs is not None else integration.REQUIRED_APPS)], failed_addons=[], with_automatic_settings=automatic, homeassistant_included=included, agents=agents or [AGENT], protected=True)
+def backup(backup_id, date='2026-10-30T12:00:00Z', slugs=(), automatic=True, included=True, agents=None, folders=(Folder.SHARE,), failed_folders=()):
+    return SimpleNamespace(backup_id=backup_id, date=date, addons=[SimpleNamespace(slug=x) for x in slugs], failed_addons=[], folders=list(folders), failed_folders=list(failed_folders), with_automatic_settings=automatic, homeassistant_included=included, agents=agents or [AGENT], protected=True)
 
 class FakeAgent:
     def __init__(self): self.backups = {}; self.archives = {}; self.downloaded = []; self.block = None
@@ -96,10 +97,13 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.hass.async_stop(force=True)
         self.tmp.cleanup()
 
-    def add(self, name, date='2026-10-30T12:00:00Z', flaw=None, victoria=False):
-        self.agent.backups[name] = backup(name,date)
-        if victoria: self.agent.backups[name].addons += [SimpleNamespace(slug=x) for x in fixture.VICTORIA]
-        self.agent.archives[name] = archive_for(name,date,flaw,victoria)
+    def add(self, name, date='2026-10-30T12:00:00Z', flaw=None, apps=()):
+        self.agent.backups[name] = backup(name,date,slugs=apps)
+        self.agent.archives[name] = archive_for(name,date,flaw,apps)
+
+    async def scan_listed(self, *names):
+        self.manager.async_get_backups.return_value=({name:self.agent.backups[name] for name in names},{})
+        await self.checks.scan()
 
     async def call(self, service, data, **kw):
         return await self.hass.services.async_call(integration.DOMAIN, service, data, blocking=True, **kw)
@@ -159,16 +163,23 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.checks.data['last_validated'], '2026-10-30T12:00:00+00:00')
         self.assertEqual(self.checks.data['last_validated_id'], 'new')
 
-    async def test_failed_required_app_is_failed_backup(self):
-        self.add('stopped', flaw='missing_' + fixture.PAPERLESS)
-        entry = self.agent.backups['stopped']
-        entry.addons = []
-        entry.failed_addons = [fixture.PAPERLESS]
-        entry.with_automatic_settings = False
-        self.manager.async_get_backups.return_value=({'stopped':entry},{})
-        await self.checks.scan()
+    async def test_automatic_backup_with_failed_app_is_failed_backup(self):
+        self.add('stopped', flaw='listed_missing_addon')
+        self.agent.backups['stopped'].failed_addons = ['abcdef01_extra']
+        await self.scan_listed('stopped')
         self.assertEqual(self.agent.downloaded, ['stopped'])
         self.assertEqual(self.checks.data['status'], 'failed')
+        self.assertEqual(self.checks.data['last_error'], 'Declared or required backup component missing')
+        self.assertEqual(self.notices[-1][0], 'create')
+
+    async def test_manual_backup_with_failed_share_is_failed_backup(self):
+        self.add('lost', flaw='unlisted_share')
+        entry = self.agent.backups['lost']
+        entry.with_automatic_settings = False; entry.folders = []; entry.failed_folders = [Folder.SHARE]
+        await self.scan_listed('lost')
+        self.assertEqual(self.agent.downloaded, ['lost'])
+        self.assertEqual(self.checks.data['status'], 'failed')
+        self.assertEqual(self.checks.data['last_error'], 'Required components absent from backup metadata')
         self.assertEqual(self.notices[-1][0], 'create')
 
     async def test_listing_failure_and_recovery_preserves_content_warning(self):
@@ -201,34 +212,40 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sensor.NativeBackupSensor(self.checks, 'status', 'Status').native_value, 'valid')
         self.assertEqual(self.checks.data['last_validated_id'], 'new')
 
-    async def test_backup_without_victoria_apps_validates(self):
+    async def test_backup_without_paperless_app_validates(self):
         self.add('plain')
-        self.assertEqual([x.slug for x in self.agent.backups['plain'].addons], [fixture.PAPERLESS])
-        self.manager.async_get_backups.return_value=({'plain':self.agent.backups['plain']},{})
-        await self.checks.scan()
+        self.assertEqual(self.agent.backups['plain'].addons, [])
+        await self.scan_listed('plain')
         self.assertEqual(self.agent.downloaded, ['plain'])
-        self.assertEqual(self.checks.data['attempts']['plain']['status'], 'valid', repr(self.checks.data['attempts']['plain']))
+        report = self.checks.data['attempts']['plain']
+        self.assertEqual(report['status'], 'valid', repr(report))
+        self.assertEqual(report['paperless_file_count'], 1)
         self.assertEqual(self.checks.data['last_validated_id'], 'plain')
 
-    async def test_backup_with_victoria_apps_still_validates(self):
-        self.add('both', victoria=True)
-        self.manager.async_get_backups.return_value=({'both':self.agent.backups['both']},{})
-        await self.checks.scan()
-        self.assertEqual(self.agent.downloaded, ['both'])
-        report = self.checks.data['attempts']['both']
+    async def test_backup_with_paperless_app_still_validates(self):
+        self.add('with_app', apps=(fixture.PAPERLESS,))
+        await self.scan_listed('with_app')
+        report = self.checks.data['attempts']['with_app']
+        self.assertEqual(report['status'], 'valid', repr(report))
+        self.assertIn(fixture.PAPERLESS + '.tar.gz', report['components'])
+
+    async def test_backup_with_victoria_apps_and_no_paperless_app_validates(self):
+        self.add('older', apps=fixture.VICTORIA)
+        await self.scan_listed('older')
+        self.assertEqual(self.agent.downloaded, ['older'])
+        report = self.checks.data['attempts']['older']
         self.assertEqual(report['status'], 'valid', repr(report))
         for slug in fixture.VICTORIA: self.assertIn(slug + '.tar.gz', report['components'])
+        self.assertNotIn(fixture.PAPERLESS + '.tar.gz', report['components'])
 
-    async def test_manual_backup_with_paperless_is_validated(self):
+    async def test_manual_backup_with_home_assistant_and_share_is_validated(self):
         self.add('manual')
         self.agent.backups['manual'].with_automatic_settings = False
-        self.manager.async_get_backups.return_value=({'manual':self.agent.backups['manual']},{})
-        await self.checks.scan()
+        await self.scan_listed('manual')
         self.assertEqual(self.agent.downloaded, ['manual'])
         self.assertEqual(self.checks.data['status'], 'valid')
 
-    async def test_partial_backup_without_paperless_is_skipped(self):
-        values = {'none':backup('none', slugs=[], automatic=False), 'victoria':backup('victoria', slugs=fixture.VICTORIA, automatic=False)}
+    async def assert_skipped(self, **values):
         self.manager.async_get_backups.return_value=(values,{})
         await self.checks.scan()
         self.assertEqual(self.agent.downloaded, [])
@@ -236,9 +253,25 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.checks.data['status'], 'unverified')
         self.assertFalse(self.notices)
 
+    async def test_manual_backup_without_share_is_skipped(self):
+        await self.assert_skipped(
+            no_folders=backup('no_folders', automatic=False, folders=()),
+            other_folder=backup('other_folder', slugs=(fixture.PAPERLESS,), automatic=False, folders=(Folder.SSL,)),
+            without_home_assistant=backup('without_home_assistant', automatic=False, included=False))
+
+    async def test_app_only_partial_backup_is_skipped(self):
+        await self.assert_skipped(
+            app_update=backup('app_update', slugs=(fixture.PAPERLESS,), automatic=False, included=False, folders=()),
+            victoria=backup('victoria', slugs=fixture.VICTORIA, automatic=False, folders=()))
+
+    async def test_failed_app_alone_does_not_select_a_manual_backup(self):
+        entry = backup('failed_app', automatic=False, folders=())
+        entry.failed_addons = [fixture.PAPERLESS]
+        await self.assert_skipped(failed_app=entry)
+
     async def test_scan_skips_legacy_and_intentional_partial(self):
         self.add('good')
-        values = {'good':self.agent.backups['good'], 'legacy':backup('legacy',date='2026-09-30T12:00:00Z'), 'partial':backup('partial', slugs=fixture.VICTORIA, automatic=False)}
+        values = {'good':self.agent.backups['good'], 'legacy':backup('legacy',date='2026-09-30T12:00:00Z'), 'partial':backup('partial', slugs=fixture.VICTORIA, automatic=False, folders=())}
         self.manager.async_get_backups.return_value=(values,{})
         self.hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
         for _ in range(200):

@@ -24,8 +24,6 @@ class ValidationResult:
 
 _LIMIT = 8 * 1024 * 1024
 _CHUNK = 1024 * 1024
-# Apps whose data every home backup must contain.
-REQUIRED_APPS = ("ca5234a0_paperless-ngx",)
 
 
 def _name(name):
@@ -133,7 +131,7 @@ def _declared_components(metadata):
         folder_slugs.append(folder.replace("/", "_"))
     if len(set(folder_slugs)) != len(folder_slugs):
         raise ValidationError("Duplicate backup folder listing")
-    if not set(REQUIRED_APPS).issubset(app_slugs) or "share" not in folder_slugs or not isinstance(metadata.get("homeassistant"), dict):
+    if "share" not in folder_slugs or not isinstance(metadata.get("homeassistant"), dict):
         raise ValidationError("Required components absent from backup metadata")
     if metadata.get("type") not in ("full", "partial"):
         raise ValidationError("Invalid backup type")
@@ -210,8 +208,8 @@ def validate_archive(stream, *, password, expected_backup_id):
         declared = _declared_components(metadata)
         if not declared.issubset(components):
             raise ValidationError("Declared or required backup component missing")
-        if not all(components.get(component) for component in ("homeassistant", *REQUIRED_APPS)):
-            raise ValidationError("Home Assistant or Paperless application data missing")
+        if not components.get("homeassistant"):
+            raise ValidationError("Home Assistant data missing")
         created = _date(metadata.get("date"))
         if paperless is None:
             raise ValidationError("Required backup component missing")
