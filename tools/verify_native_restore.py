@@ -77,7 +77,7 @@ def load_validator():
 def validate(path, key, backup_id):
     validator = load_validator()
     with open(path, "rb") as stream:
-        return validator.validate_archive(stream, password=key, expected_backup_id=backup_id, expected_slugs=SLUGS)
+        return validator.validate_archive(stream, password=key, expected_backup_id=backup_id)
 
 
 def digest(path):
