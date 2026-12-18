@@ -4,11 +4,11 @@ This integration checks the actual encrypted B2 artifact before a complete-home 
 
 ## What is checked
 
-The validator selects the existing configured Backblaze B2 agent and downloads the requested backup ID from that agent. It streams decryption using HA's existing backup key. It requires the HA configuration, Paperless app data and Share/Paperless media. Every app and folder listed in the archive metadata must have a readable, authenticated component.
+The validator selects the existing configured Backblaze B2 agent and downloads the requested backup ID from that agent. It streams decryption using HA's existing backup key. It requires the HA configuration and the Paperless media in Share (`share/paperless/media/`). Every app and folder listed in the archive metadata must have a readable, authenticated component.
 
-The VictoriaMetrics and VictoriaLogs apps are not required. A backup that still contains them is accepted. They are checked like any other listed app: present and readable, with no inspection of their snapshot exports.
+No app is required. A backup that contains apps, such as Paperless or the VictoriaMetrics and VictoriaLogs apps, is accepted. Each listed app must be present and readable. Its contents are not inspected.
 
-The completed event and HA's built-in last-successful timestamp can advance despite an omitted app or folder. They are not the content-validation result. A deliberate partial backup does not replace a complete-home recovery point. A backup counts as complete-home when it was made with the automatic backup settings, or when it lists the Paperless app, including as failed. The automatic check skips other backups.
+The completed event and HA's built-in last-successful timestamp can advance despite an omitted app or folder. They are not the content-validation result. A deliberate partial backup does not replace a complete-home recovery point. A backup counts as complete-home when it includes Home Assistant and either was made with the automatic backup settings or lists the Share folder, including as a failed folder. The automatic check skips other backups, such as app-update backups and manual backups that leave out Share.
 
 ## States and actions
 
@@ -24,7 +24,7 @@ New complete-home backups are checked after completion and retried after startup
 
 Use the shipped `tools/native_restore_lab.py` and `tools/verify_native_restore.py` commands to repeat the recovery drill. The lab uses ARM64 HA OS with QEMU/HVF. Preload required public container images before locking the lab. The restore lock permanently forbids Internet preload mode for that lab disk.
 
-Only after the lab is locked and running with restricted networking may a production backup be introduced. Restore the exact B2 artifact through HA/Supervisor and compare restored Paperless media with the archive manifest. The `restore` command also requires the VictoriaMetrics, VictoriaLogs and Paperless apps to start and the historical queries to match, so it can pass only for a backup that still contains the two Victoria apps. Production-LAN access and Internet access must fail in the isolated guest.
+Only after the lab is locked and running with restricted networking may a production backup be introduced. Restore the exact B2 artifact through HA/Supervisor and compare restored Paperless media with the archive manifest. The `restore` command also requires the VictoriaMetrics, VictoriaLogs and Paperless apps to start and the historical queries to match, so it can pass only for a backup that still contains those three apps. Production-LAN access and Internet access must fail in the isolated guest.
 
 Supervisor normally requires Internet connectivity for a full restore. After checking the lab's isolation, the restore command ignores only its `internet_host` and `internet_system` job conditions in that disposable guest and records the settings in the proof. Health and free-space checks remain enabled. No network access is enabled. The command also checks the CLI's JSON result: an exit code of zero can accompany a rejected restore.
 

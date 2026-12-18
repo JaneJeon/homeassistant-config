@@ -1,6 +1,6 @@
 validate:
   name: Validate B2 backup contents
-  description: Read the exact B2 archive and check its listed components, Paperless data and Share contents.
+  description: Read the exact B2 archive and check its listed components, Home Assistant data and the Paperless media in Share.
   fields:
     backup_id:
       name: Backup ID

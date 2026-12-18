@@ -48,9 +48,9 @@ Nothing in GitHub can reach the Green: no deploy secrets, no inbound webhook. Th
 
 `packages/safe_share_backup.yaml` runs `script.backup_share_safely` daily at 05:24 Pacific. Keep the built-in backup schedule off to avoid a second, unprotected run. The script uses Home Assistant's automatic-backup settings for content, encryption, B2 destination and retention.
 
-Share is included for Paperless and other applications.
+Share is included because it holds the Paperless documents and other application data.
 
-For an immediate complete backup, run **Backup share safely** from Scripts. The `native_snapshot_backups` integration reads the exact B2 artifact. It checks that every listed app and folder is present and readable, and that Home Assistant, Paperless and the Paperless media in Share have data. It does not require the VictoriaMetrics and VictoriaLogs apps, and it accepts a backup that still includes them. A failed or unreadable app or folder cannot silently count as a current complete backup.
+For an immediate complete backup, run **Backup share safely** from Scripts. The `native_snapshot_backups` integration reads the exact B2 artifact. It checks that every listed app and folder is present and readable, and that Home Assistant and the Paperless media in Share have data. No app is required. A failed or unreadable app or folder cannot silently count as a current complete backup.
 
 Backup health uses `sensor.native_snapshot_backup_last_validated`. A completed upload is separate from content validation, and content validation is separate from a demonstrated full restore. See `custom_components/native_snapshot_backups/README.md` for the states and repeatable restore drill. Migration and recovery evidence belongs in the Craft session **VM and VL PagerDuty alerts — 2026-10-30**.
 
