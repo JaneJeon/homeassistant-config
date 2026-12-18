@@ -1,14 +1,14 @@
 # Native snapshot backup validation
 
-This integration checks the actual encrypted B2 artifact before a complete-home backup advances the backup-health timestamp. It complements the snapshot-aware VictoriaMetrics and VictoriaLogs apps in `homeassistant-apps`.
+This integration checks the actual encrypted B2 artifact before a complete-home backup advances the backup-health timestamp. Its domain, entity ids and service names keep the `native_snapshot` name so that automations and saved validation state keep working. It does not inspect native database exports.
 
 ## What is checked
 
-The validator selects the existing configured Backblaze B2 agent and downloads the requested backup ID from that agent. It streams decryption using HA's existing backup key. It requires the HA configuration, Paperless app data, Share/Paperless media and both native snapshot exports. Every app and folder listed in the archive metadata must have a readable, authenticated component.
+The validator selects the existing configured Backblaze B2 agent and downloads the requested backup ID from that agent. It streams decryption using HA's existing backup key. It requires the HA configuration, Paperless app data and Share/Paperless media. Every app and folder listed in the archive metadata must have a readable, authenticated component.
 
-The native exports must match their installation identities, pinned engine versions and file inventories. Live/work directories and pending promotion operations are forbidden in the artifact. The snapshot request must start at or after the outer archive's creation time. An app that was stopped cannot silently contribute an old export as a new snapshot.
+The VictoriaMetrics and VictoriaLogs apps are not required. A backup that still contains them is accepted. They are checked like any other listed app: present and readable, with no inspection of their snapshot exports.
 
-The completed event and HA's built-in last-successful timestamp can advance despite an omitted app or folder. They are not the content-validation result. A deliberate partial backup does not replace a complete-home recovery point.
+The completed event and HA's built-in last-successful timestamp can advance despite an omitted app or folder. They are not the content-validation result. A deliberate partial backup does not replace a complete-home recovery point. A backup counts as complete-home when it was made with the automatic backup settings, or when it lists the Paperless app, including as failed. The automatic check skips other backups.
 
 ## States and actions
 
@@ -24,7 +24,7 @@ New complete-home backups are checked after completion and retried after startup
 
 Use the shipped `tools/native_restore_lab.py` and `tools/verify_native_restore.py` commands to repeat the recovery drill. The lab uses ARM64 HA OS with QEMU/HVF. Preload required public container images before locking the lab. The restore lock permanently forbids Internet preload mode for that lab disk.
 
-Only after the lab is locked and running with restricted networking may a production backup be introduced. Restore the exact B2 artifact through HA/Supervisor, check native app startup and historical query results, and compare restored Paperless media with the archive manifest. Production-LAN access and Internet access must fail in the isolated guest.
+Only after the lab is locked and running with restricted networking may a production backup be introduced. Restore the exact B2 artifact through HA/Supervisor and compare restored Paperless media with the archive manifest. The `restore` command also requires the VictoriaMetrics, VictoriaLogs and Paperless apps to start and the historical queries to match, so it can pass only for a backup that still contains the two Victoria apps. Production-LAN access and Internet access must fail in the isolated guest.
 
 Supervisor normally requires Internet connectivity for a full restore. After checking the lab's isolation, the restore command ignores only its `internet_host` and `internet_system` job conditions in that disposable guest and records the settings in the proof. Health and free-space checks remain enabled. No network access is enabled. The command also checks the CLI's JSON result: an exit code of zero can accompany a rejected restore.
 
@@ -32,9 +32,7 @@ Keep the evidence report private: it records the backup ID, artifact digest, sof
 
 For a backup whose Supervisor metadata says `partial`, the command restores Home Assistant and every declared app and folder. That metadata reflects the configured content selection; the proof records the selection so omitted restore arguments cannot silently reduce the drill.
 
-Run `tools/test_native_snapshot_real_faults.py` with a quiesced legacy baseline and its `--reference-time` to repeat actual ENOSPC and SIGKILL tests against the published images. The preceding day must contain metrics and logs. The test uses disposable Linux Docker volumes, disables container networking, mounts the baseline read-only, and checks historical aggregates after recovery. Keep the source and result outside Git.
-
-After a passing restore, `tools/test_native_snapshot_stopped_lab.py --help` describes the stopped-app drill. It stops both native apps in that same isolated lab, creates a new encrypted local backup, and requires rejection specifically for stale snapshots. It compares archived generations and payload hashes with the stopped data and watches for unintended starts. It deliberately leaves the lab apps stopped with automatic boot and watchdog disabled. A private `--prestop-report` can resume a test interrupted after stopping them; restarting them would invalidate that test.
+Run `tools/test_native_snapshot_real_faults.py` with a quiesced legacy baseline and its `--reference-time` to repeat actual ENOSPC and SIGKILL tests against the published VictoriaMetrics and VictoriaLogs app images. The preceding day must contain metrics and logs. The test uses disposable Linux Docker volumes, disables container networking, mounts the baseline read-only, and checks historical aggregates after recovery. Keep the source and result outside Git.
 
 Create a local environment for the operator commands:
 

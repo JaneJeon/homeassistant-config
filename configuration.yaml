@@ -3,7 +3,7 @@ default_config:
 # Temporary stack capture for the unexplained Core stalls. Does not restart Core.
 core_stall_watchdog:
 
-# Verify the exact encrypted B2 artifacts, including fresh native VM/VL exports.
+# Verify the exact encrypted B2 artifacts before a backup counts as complete.
 native_snapshot_backups:
 
 homeassistant:

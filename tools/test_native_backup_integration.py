@@ -35,7 +35,7 @@ from custom_components.native_snapshot_backups import sensor
 
 AGENT = 'backblaze_b2.selected'
 
-def archive_for(backup_id, date, flaw=None):
+def archive_for(backup_id, date, flaw=None, victoria=False):
     old_add = fixture.add
     def add(tar, name, value, kind=None):
         if name == 'backup.json':
@@ -43,12 +43,12 @@ def archive_for(backup_id, date, flaw=None):
             value = json.dumps(data).encode()
         return old_add(tar, name, value, kind)
     fixture.add = add
-    try: return fixture.make(flaw=flaw)
+    try: return fixture.make(flaw=flaw, victoria=victoria)
     finally: fixture.add = old_add
 
 
 def backup(backup_id, date='2026-10-30T12:00:00Z', slugs=None, automatic=True, included=True, agents=None):
-    return SimpleNamespace(backup_id=backup_id, date=date, addons=[SimpleNamespace(slug=x) for x in (slugs if slugs is not None else integration.EXPECTED_SLUGS)], failed_addons=[], with_automatic_settings=automatic, homeassistant_included=included, agents=agents or [AGENT], protected=True)
+    return SimpleNamespace(backup_id=backup_id, date=date, addons=[SimpleNamespace(slug=x) for x in (slugs if slugs is not None else integration.REQUIRED_APPS)], failed_addons=[], with_automatic_settings=automatic, homeassistant_included=included, agents=agents or [AGENT], protected=True)
 
 class FakeAgent:
     def __init__(self): self.backups = {}; self.archives = {}; self.downloaded = []; self.block = None
@@ -96,9 +96,10 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.hass.async_stop(force=True)
         self.tmp.cleanup()
 
-    def add(self, name, date='2026-10-30T12:00:00Z', flaw=None):
+    def add(self, name, date='2026-10-30T12:00:00Z', flaw=None, victoria=False):
         self.agent.backups[name] = backup(name,date)
-        self.agent.archives[name] = archive_for(name,date,flaw)
+        if victoria: self.agent.backups[name].addons += [SimpleNamespace(slug=x) for x in fixture.VICTORIA]
+        self.agent.archives[name] = archive_for(name,date,flaw,victoria)
 
     async def call(self, service, data, **kw):
         return await self.hass.services.async_call(integration.DOMAIN, service, data, blocking=True, **kw)
@@ -142,7 +143,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.checks.data['latest_created_at'], '2026-10-30T12:00:00+00:00')
 
     async def test_old_recheck_does_not_clear_new_failure_or_advance_clock(self):
-        self.add('new', flaw='corrupt'); self.add('old', date='2026-10-30T11:59:00Z')
+        self.add('new', flaw='corrupt_generic'); self.add('old', date='2026-10-30T11:59:00Z')
         await self.checks.validate('new')
         self.assertEqual(self.checks.data['status'], 'failed')
         old_report = await self.checks.validate('old')
@@ -158,11 +159,11 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.checks.data['last_validated'], '2026-10-30T12:00:00+00:00')
         self.assertEqual(self.checks.data['last_validated_id'], 'new')
 
-    async def test_stopped_native_app_is_failed_backup(self):
-        self.add('stopped', flaw='missing')
+    async def test_failed_required_app_is_failed_backup(self):
+        self.add('stopped', flaw='missing_' + fixture.PAPERLESS)
         entry = self.agent.backups['stopped']
-        entry.addons = [SimpleNamespace(slug=integration.EXPECTED_SLUGS[0])]
-        entry.failed_addons = [integration.EXPECTED_SLUGS[1]]
+        entry.addons = []
+        entry.failed_addons = [fixture.PAPERLESS]
         entry.with_automatic_settings = False
         self.manager.async_get_backups.return_value=({'stopped':entry},{})
         await self.checks.scan()
@@ -171,7 +172,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.notices[-1][0], 'create')
 
     async def test_listing_failure_and_recovery_preserves_content_warning(self):
-        self.add('bad', flaw='corrupt')
+        self.add('bad', flaw='corrupt_generic')
         await self.checks.validate('bad')
         self.manager.async_get_backups.return_value=({}, {AGENT: RuntimeError('offline')})
         await self.checks.scan()
@@ -200,9 +201,44 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sensor.NativeBackupSensor(self.checks, 'status', 'Status').native_value, 'valid')
         self.assertEqual(self.checks.data['last_validated_id'], 'new')
 
+    async def test_backup_without_victoria_apps_validates(self):
+        self.add('plain')
+        self.assertEqual([x.slug for x in self.agent.backups['plain'].addons], [fixture.PAPERLESS])
+        self.manager.async_get_backups.return_value=({'plain':self.agent.backups['plain']},{})
+        await self.checks.scan()
+        self.assertEqual(self.agent.downloaded, ['plain'])
+        self.assertEqual(self.checks.data['attempts']['plain']['status'], 'valid', repr(self.checks.data['attempts']['plain']))
+        self.assertEqual(self.checks.data['last_validated_id'], 'plain')
+
+    async def test_backup_with_victoria_apps_still_validates(self):
+        self.add('both', victoria=True)
+        self.manager.async_get_backups.return_value=({'both':self.agent.backups['both']},{})
+        await self.checks.scan()
+        self.assertEqual(self.agent.downloaded, ['both'])
+        report = self.checks.data['attempts']['both']
+        self.assertEqual(report['status'], 'valid', repr(report))
+        for slug in fixture.VICTORIA: self.assertIn(slug + '.tar.gz', report['components'])
+
+    async def test_manual_backup_with_paperless_is_validated(self):
+        self.add('manual')
+        self.agent.backups['manual'].with_automatic_settings = False
+        self.manager.async_get_backups.return_value=({'manual':self.agent.backups['manual']},{})
+        await self.checks.scan()
+        self.assertEqual(self.agent.downloaded, ['manual'])
+        self.assertEqual(self.checks.data['status'], 'valid')
+
+    async def test_partial_backup_without_paperless_is_skipped(self):
+        values = {'none':backup('none', slugs=[], automatic=False), 'victoria':backup('victoria', slugs=fixture.VICTORIA, automatic=False)}
+        self.manager.async_get_backups.return_value=(values,{})
+        await self.checks.scan()
+        self.assertEqual(self.agent.downloaded, [])
+        self.assertEqual(self.checks.data['attempts'], {})
+        self.assertEqual(self.checks.data['status'], 'unverified')
+        self.assertFalse(self.notices)
+
     async def test_scan_skips_legacy_and_intentional_partial(self):
         self.add('good')
-        values = {'good':self.agent.backups['good'], 'legacy':backup('legacy',date='2026-09-30T12:00:00Z'), 'partial':backup('partial', slugs=[integration.EXPECTED_SLUGS[0]], automatic=False)}
+        values = {'good':self.agent.backups['good'], 'legacy':backup('legacy',date='2026-09-30T12:00:00Z'), 'partial':backup('partial', slugs=fixture.VICTORIA, automatic=False)}
         self.manager.async_get_backups.return_value=(values,{})
         self.hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
         for _ in range(200):
@@ -253,7 +289,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         await restarted.stop()
 
     async def test_failed_notification_persists_report(self):
-        self.add('bad', flaw='corrupt'); self.notification_fails=True
+        self.add('bad', flaw='corrupt_generic'); self.notification_fails=True
         try: await self.checks.validate('bad')
         except Exception: pass
         self.assertEqual(self.checks.data['attempts']['bad']['status'],'failed')

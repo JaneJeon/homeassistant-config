@@ -1045,7 +1045,7 @@
 - id: '1789902218414'
   alias: Resolve - Automatic backup recovered
   description: Dismiss the backup problem warning after a newer complete B2 archive passes
-    native snapshot content validation.
+    content validation.
   triggers:
   - platform: state
     entity_id: sensor.native_snapshot_backup_last_validated

@@ -21,12 +21,11 @@ from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .archive import ValidationError, validate_archive
+from .archive import REQUIRED_APPS, ValidationError, validate_archive
 from .stream import AsyncDownloadReader
 
 DOMAIN = "native_snapshot_backups"
 SIGNAL = f"{DOMAIN}_updated"
-EXPECTED_SLUGS = ("894a6dc5_victoria-metrics", "894a6dc5_victoria-logs")
 CONFIG_SCHEMA = cv.empty_config_schema(DOMAIN)
 _LOGGER = logging.getLogger(__name__)
 _MIN_TIME = datetime.min.replace(tzinfo=UTC)
@@ -111,7 +110,11 @@ class NativeBackupChecks:
                 for backup in backups.values():
                     present = {addon.slug for addon in backup.addons}
                     failed = {getattr(addon, "slug", addon) for addon in backup.failed_addons}
-                    complete_home = backup.with_automatic_settings or set(EXPECTED_SLUGS) <= present | failed
+                    # A full home backup is one made with the automatic settings, or a manual
+                    # one that lists every required app. A required app that failed still
+                    # counts: that backup was meant to be complete, so it is checked and
+                    # reported as failed. Other partial backups are skipped.
+                    complete_home = backup.with_automatic_settings or set(REQUIRED_APPS) <= present | failed
                     if (backup.homeassistant_included and complete_home and agent_id in backup.agents
                             and dt_util.parse_datetime(backup.date) >= armed_at):
                         candidates.append(backup)
@@ -195,8 +198,7 @@ class NativeBackupChecks:
                     stream = await agent.async_download_backup(backup_id)
                     reader = self.reader = AsyncDownloadReader(self.hass.loop, stream)
                     worker = self.hass.async_add_executor_job(partial(
-                        validate_archive, reader, password=password,
-                        expected_backup_id=backup_id, expected_slugs=EXPECTED_SLUGS,
+                        validate_archive, reader, password=password, expected_backup_id=backup_id,
                     ))
                     try:
                         result = await asyncio.shield(worker)
