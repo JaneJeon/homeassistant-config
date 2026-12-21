@@ -398,6 +398,14 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
             self.app.days["days"] = days
             with self.assertRaisesRegex(HomeAssistantError, "invalid available days"):
                 await self.response_service("available_days")
+        self.app.days["days"] = {"2026-06-12": 3, "2026-06-13": 2}
+        self.app.days["recovered_days"] = ["2026-06-13"]
+        self.assertEqual(await self.response_service("available_days"), self.app.days)
+        for recovered in ("2026-06-13", ["2026-06-14"], ["2026-06-13"] * 2, [1]):
+            self.app.days["recovered_days"] = recovered
+            with self.assertRaisesRegex(HomeAssistantError, "invalid available days"):
+                await self.response_service("available_days")
+        del self.app.days["recovered_days"]
         self.app.days["days"] = {}
         self.assertEqual((await self.response_service("available_days"))["days"], {})
 

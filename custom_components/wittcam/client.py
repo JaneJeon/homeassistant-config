@@ -169,7 +169,17 @@ class WittcamClient:
                     raise ValueError
         except ValueError:
             raise AppError("The WittCam app returned invalid available days.") from None
-        return {"timezone": data["timezone"], "days": days}
+        recovered = data.get("recovered_days", [])
+        if (
+            not isinstance(recovered, list)
+            or any(not isinstance(day, str) or day not in days for day in recovered)
+            or len(set(recovered)) != len(recovered)
+        ):
+            raise AppError("The WittCam app returned invalid available days.")
+        result = {"timezone": data["timezone"], "days": days}
+        if recovered:
+            result["recovered_days"] = recovered
+        return result
 
     async def async_export(self, fields: dict) -> str:
         async with self._status_lock:
