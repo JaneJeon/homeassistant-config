@@ -17,7 +17,7 @@ Green verifies the frame count before replacing a video. If encoding fails, it r
 
 Open **Cameras → Balcony** and tap **Time-lapse** beside **Recordings**, just below the preview. In the dialog, **First day** and **Last day** both start on the latest day with daylight photos. Select the first day, then tap the last day in the calendar. Tap the same date twice for a single day. The calendar uses Pacific dates, even if your phone is abroad.
 
-Only dates with daylight photos are selectable. The summary shows the photo count, estimated playback length and any days skipped. For a longer range, **One photo per day** picks each available day’s photo closest to noon.
+Dates with daylight originals or recovered footage are selectable. An asterisk identifies days recovered from a saved video. Frame order is preserved, but the original capture times are unavailable, so daylight is estimated using brightness. For one photo per day, these dates use the retained original near-noon photo. The summary shows the photo count, estimated playback length and any days skipped. For a longer range, **One photo per day** picks each available day’s photo closest to noon.
 
 Choose **Create time-lapse**. You can close the dialog while the video renders. Home Assistant sends a notification when it finishes. Reopen **Time-lapse** and choose **Watch latest time-lapse**, or open **Recordings → Custom → Latest.mp4**.
 

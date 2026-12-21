@@ -49,7 +49,7 @@ class WittcamCalendar extends HTMLElement {
         #grid button:disabled {font-weight:400}
         #grid .inside {background:color-mix(in srgb,var(--accent) 12%,transparent);border-radius:0}
         #grid [aria-pressed=true]:enabled,#make {background:var(--accent); color:var(--text-primary-color,#fff)}
-        #calendar p,#summary {margin:10px 0 2px;color:var(--muted);line-height:1.45}
+        #calendar p,#summary,#recovery-note {margin:10px 0 2px;color:var(--muted);line-height:1.45}
         label {display:flex;align-items:center;gap:8px;min-height:42px}
         input {width:18px;height:18px;margin:0}
         #make,#watch {width:100%;margin:12px 0 4px}
@@ -80,9 +80,11 @@ class WittcamCalendar extends HTMLElement {
               <button id="next" aria-label="Next month">›</button></nav>
             <div id="grid"></div>
             <p id="hint"></p>
+            <small id="recovery-legend" hidden>* Recovered from saved video</small>
           </div>
           <label hidden><input type="checkbox" id="daily">One photo per day, closest to noon</label>
           <p id="summary" aria-live="polite"></p>
+          <p id="recovery-note" aria-live="polite" hidden></p>
           <button id="make">Create time-lapse</button>
           <small>Replaces the last custom video. Your photos stay saved.</small>
         </div>
@@ -214,10 +216,15 @@ class WittcamCalendar extends HTMLElement {
     this.loading = true;
     this.draw();
     try {
-      const { days, timezone } = await this.call("available_days");
+      const {
+        days,
+        timezone,
+        recovered_days = [],
+      } = await this.call("available_days");
       if (rev !== this.revision) return;
       this.loadedAt = Date.now();
       this.days = days;
+      this.recoveredDays = new Set(recovered_days);
       this.zone =
         timezone === "America/Los_Angeles" ? "Pacific time" : timezone;
       this.dates = Object.keys(days).sort();
@@ -288,7 +295,8 @@ class WittcamCalendar extends HTMLElement {
       const date = iso(ms);
       const button = document.createElement("button");
       button.dataset.day = date;
-      button.textContent = Number(date.slice(-2));
+      const recovered = this.recoveredDays.has(date);
+      button.textContent = Number(date.slice(-2)) + (recovered ? "*" : "");
       button.disabled = !this.allowed(date);
       const count = this.days[date];
       const info = !count
@@ -298,7 +306,13 @@ class WittcamCalendar extends HTMLElement {
           : count === 1
             ? "1 photo"
             : count + " photos";
-      button.setAttribute("aria-label", shortDate(date) + ", " + info);
+      button.setAttribute(
+        "aria-label",
+        shortDate(date) +
+          ", " +
+          info +
+          (recovered ? ", recovered from saved video" : ""),
+      );
       button.setAttribute(
         "aria-pressed",
         date === this.start || date === this.end,
@@ -307,6 +321,9 @@ class WittcamCalendar extends HTMLElement {
         button.className = "inside";
       grid.append(button);
     }
+    this.$("#recovery-legend").hidden = ![...this.recoveredDays].some((day) =>
+      day.startsWith(this.month),
+    );
     this.$("#hint").textContent =
       this.editing === "start"
         ? "Choose a first day with photos."
@@ -334,7 +351,9 @@ class WittcamCalendar extends HTMLElement {
     this.$("#retry").hidden = ready || this.loading;
     if (ready) {
       for (const field of ["start", "end"]) {
-        this.$("#" + field + " span").textContent = shortDate(this[field]);
+        this.$("#" + field + " span").textContent =
+          shortDate(this[field]) +
+          (this.recoveredDays.has(this[field]) ? " · Recovered" : "");
         this.$("#" + field).setAttribute(
           "aria-expanded",
           this.editing === field,
@@ -369,6 +388,20 @@ class WittcamCalendar extends HTMLElement {
       ]
         .filter(Boolean)
         .join(" · ");
+      const recoveredCount = dates.filter((day) =>
+        this.recoveredDays.has(day),
+      ).length;
+      this.$("#recovery-note").hidden = recoveredCount === 0;
+      this.$("#recovery-note").textContent =
+        recoveredCount === 0
+          ? ""
+          : (recoveredCount === 1
+              ? "1 recovered day"
+              : recoveredCount + " recovered days") +
+            ". " +
+            (daily.checked
+              ? "Uses the original near-noon photos for those dates."
+              : "Frames come from saved videos. Daylight selection is approximate and capture times are unknown.");
       this.$("#make").disabled =
         !!this.busy || this.loading || !count || offline;
     }

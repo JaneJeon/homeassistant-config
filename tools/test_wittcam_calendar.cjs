@@ -213,3 +213,36 @@ test("reopening retains rejected exports but discards obsolete playback errors",
   await play;
   assert.equal(card.$("#error").textContent, "Export denied");
 });
+
+test("recovered days stay selectable and explain the source of footage", async () => {
+  const { card, archive, button, click, requests } = fixture();
+  archive.days["2026-12-08"] = 54;
+  archive.recovered_days = ["2026-12-08"];
+  await card.load();
+  card.toggle("start");
+  const recovered = button("2026-12-08");
+  assert.equal(recovered.disabled, false);
+  assert.match(recovered.textContent, /\*/);
+  assert.match(recovered["aria-label"], /recovered from saved video/);
+  assert.equal(card.$("#recovery-legend").hidden, false);
+  click("2026-12-08");
+  click(last);
+  assert.match(card.$("#start span").textContent, /Recovered/);
+  assert.match(card.$("#summary").textContent, /57 photos/);
+  assert.match(
+    card.$("#recovery-note").textContent,
+    /1 recovered day.*approximate/,
+  );
+  card.$("#daily").checked = true;
+  card.draw();
+  assert.match(card.$("#summary").textContent, /2 photos/);
+  assert.match(
+    card.$("#recovery-note").textContent,
+    /original near-noon photos/,
+  );
+  await card.submit();
+  assert.deepEqual(
+    { ...requests[0].service_data },
+    { start_date: "2026-12-08", end_date: last, daily: true },
+  );
+});
