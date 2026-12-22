@@ -339,6 +339,21 @@ class WittcamCalendar extends HTMLElement {
   get busy() {
     return ["sending", "waiting", "queued", "running"].includes(this.phase);
   }
+  // The dates above can differ from those of the export in progress, for example
+  // on another phone. The app's message ends with its interval.
+  get coverage() {
+    const [, start, end] =
+      this.sensor?.attributes.export_message?.match(
+        /(\d{4}-\d\d-\d\d) \S+ through (\d{4}-\d\d-\d\d)/,
+      ) ?? [];
+    if (!start || this.phase === "sending") return "";
+    return (
+      "This time-lapse covers " +
+      shortDate(start) +
+      (end === start ? "" : " to " + shortDate(end)) +
+      ". "
+    );
+  }
   // The export that Latest.mp4 holds. Rendering a new one leaves it playable.
   get latest() {
     const a = this.sensor?.attributes;
@@ -426,7 +441,8 @@ class WittcamCalendar extends HTMLElement {
       ready && offline
         ? "Waiting for WittCam to reconnect…"
         : this.busy
-          ? (phase === "waiting"
+          ? this.coverage +
+            (phase === "waiting"
               ? "The renderer can’t be reached. The video starts by itself when it’s back. "
               : phase === "queued"
                 ? "Your video is next. "
