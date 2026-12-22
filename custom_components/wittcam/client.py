@@ -12,6 +12,7 @@ from .const import SETTING_VALUES
 
 _TIMEOUT = aiohttp.ClientTimeout(total=20)
 _MAX_FRAME_BYTES = 8 * 1024 * 1024
+_EXPORT_STATES = ("idle", "queued", "running", "complete", "failed")
 
 
 class AppError(Exception):
@@ -36,6 +37,8 @@ class AppStatus:
     capture_error: str | None
     archive_error: str | None
     export: ExportStatus
+    export_phase: str  # The export's state, or "waiting" or "cancelled".
+    latest_export_id: str  # The export that Custom → Latest.mp4 holds, if any.
 
 
 class WittcamClient:
@@ -80,6 +83,8 @@ class WittcamClient:
                         raise AppError("The WittCam app returned an empty frame.")
                     return bytes(data)
 
+                if response.status == 204:
+                    return {}
                 data = await response.json()
                 if not isinstance(data, dict):
                     raise AppError("The WittCam app returned invalid data.")
@@ -141,13 +146,25 @@ class WittcamClient:
                 not isinstance(export.id, str)
                 or not isinstance(export.message, str)
                 or type(export.count) is not int
-                or export.state
-                not in ("idle", "queued", "running", "complete", "failed")
+                or export.state not in _EXPORT_STATES
             ):
+                raise ValueError
+            # App versions before 1.3.0 report neither of these.
+            phase = data.get("export_phase", export.state)
+            if phase not in (*_EXPORT_STATES, "waiting", "cancelled"):
+                raise ValueError
+            if "latest_export" in data:
+                latest = data["latest_export"]
+                latest_id = latest["id"] if latest is not None else ""
+            else:
+                latest_id = export.id if export.state == "complete" else ""
+            if not isinstance(latest_id, str):
                 raise ValueError
         except (KeyError, TypeError, ValueError):
             raise AppError("The WittCam app returned an invalid status.") from None
-        return AppStatus(last_capture, capture_error, archive_error, export)
+        return AppStatus(
+            last_capture, capture_error, archive_error, export, phase, latest_id
+        )
 
     async def async_days(self) -> dict:
         data = await self._request("GET", "/v1/days")
@@ -187,3 +204,7 @@ class WittcamClient:
         if not isinstance(job_id := result.get("id"), str) or not job_id:
             raise AppError("The WittCam app did not return an export ID.")
         return job_id
+
+    async def async_cancel_export(self, job_id: str) -> None:
+        async with self._status_lock:
+            await self._request("DELETE", f"/v1/exports/{job_id}")

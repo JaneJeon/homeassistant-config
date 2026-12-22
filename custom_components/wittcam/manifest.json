@@ -1,7 +1,7 @@
 {
   "domain": "wittcam",
   "name": "WittCam",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "documentation": "https://github.com/JaneJeon/homeassistant-config/tree/master/custom_components/wittcam",
   "codeowners": [],
   "config_flow": true,

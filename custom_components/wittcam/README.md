@@ -11,7 +11,7 @@ Open **Media → My media → WittCam** after midnight for the previous day’s 
 - **Daily** plays twelve photos per second. An hour of daylight takes one second to watch. Green keeps the last 30 days of clips.
 - **Plant growth** plays the last eight weeks at four days per second. Each day contributes the photo closest to noon within two hours. Days without a qualifying photo are skipped.
 
-Green verifies the frame count before replacing a video. If encoding fails, it reports the failure and retries later. The camera can keep taking photos during an encode.
+Green sends the photos to a renderer on the Kubernetes cluster, which makes the video and checks its frame count. Green replaces the old video only after the new one has arrived complete. If the cluster is down, videos wait on Green and start by themselves when it is back. The camera keeps taking photos the whole time. Home Assistant notifies you if a video fails, or if videos have waited for more than a day.
 
 ## Watch a day or a range
 
@@ -21,11 +21,19 @@ Dates with daylight originals or recovered footage are selectable. An asterisk i
 
 Choose **Create time-lapse**. You can close the dialog while the video renders. Home Assistant sends a notification when it finishes. Reopen **Time-lapse** and choose **Watch latest time-lapse**, or open **Recordings → Custom → Latest.mp4**.
 
-A successful export replaces the last custom video. Save a copy first if you want to keep it. A failed export leaves the previous video intact. Only one export can run at a time.
+The button shows where the video is:
+
+- **Waiting for the renderer** means that the cluster cannot be reached. The video starts by itself when it is back.
+- **Queued** means that your video is next. Another one may have to finish first.
+- **Rendering** means that it is being made.
+
+To choose other dates while it waits, tap **Cancel this time-lapse** first. It cannot be cancelled once it renders.
+
+A successful export replaces the last custom video. Save a copy first if you want to keep it. Until then you can still watch the previous one. A failed or cancelled export leaves it intact. Only one export can run at a time.
 
 ## Set up the dashboard
 
-Install WittCam 1.1.0 or later before updating the integration. Add `/local/wittcam-calendar.js` as a JavaScript module in the dashboard resources and put this card below the camera. Use the device’s **Last capture** entity if its ID differs.
+Install WittCam 1.1.0 or later before updating the integration. Waiting and cancelling need WittCam 1.3.0. Add `/local/wittcam-calendar.js` as a JavaScript module in the dashboard resources and put this card below the camera. Use the device’s **Last capture** entity if its ID differs.
 
 ```yaml
 type: custom:wittcam-calendar
@@ -35,7 +43,7 @@ grid_options:
   rows: auto
 ```
 
-The card calls `wittcam.available_days` and `wittcam.render_timelapse` through Home Assistant. The latter requires both `start_date` and `end_date` as YYYY-MM-DD dates. The optional `daily` flag defaults to false. The calendar replaces the old script and its time fields.
+The card calls `wittcam.available_days`, `wittcam.render_timelapse` and `wittcam.cancel_timelapse` through Home Assistant. `render_timelapse` requires both `start_date` and `end_date` as YYYY-MM-DD dates. The optional `daily` flag defaults to false. The calendar replaces the old script and its time fields.
 
 ## Installation and storage
 
