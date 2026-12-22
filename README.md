@@ -50,6 +50,8 @@ Home Assistant's own automatic backup schedule makes one backup a day, at a time
 
 Share is included because it holds the Paperless documents and other application data.
 
+Backups on the Green's own disk are temporary (Jane, 2026-12-22). App updates leave one there: Supervisor's auto update always backs the app up first, and so does an update by hand with "Keep backup of the last version" on. Once the update is done it has no use, because the way back is the daily Backblaze backup. `packages/local_backup_cleanup.yaml` runs `scripts/prune_local_backups.py` every hour, which deletes the local copy of every backup at least 30 minutes old, unless a backup, restore or update is running. It removes only Supervisor's local location, so the Backblaze copies are out of its reach. If it starts failing, Telegram says so once.
+
 For an extra backup with the same settings, run the `backup.create_automatic` action. The `native_snapshot_backups` integration reads the exact B2 artifact. It checks that every listed app and folder is present and readable, and that Home Assistant and the Paperless media in Share have data. No app is required. A failed or unreadable app or folder cannot silently count as a current complete backup.
 
 Backup health uses `sensor.native_snapshot_backup_last_validated`. A completed upload is separate from content validation, and content validation is separate from a demonstrated full restore. See `custom_components/native_snapshot_backups/README.md` for the states and repeatable restore drill. Migration and recovery evidence belongs in the Craft session **VM and VL PagerDuty alerts — 2026-10-30**.
