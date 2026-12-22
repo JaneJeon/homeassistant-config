@@ -367,6 +367,11 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("3 photos", self.notification("wittcam_export"))
         self.assertIn("WittCam%2FCustom", self.notification("wittcam_export"))
 
+        # A result that was already announced stays quiet after the next restart.
+        await self.stop_core()
+        await self.start_core()
+        self.assertEqual(self.notification("wittcam_export"), "")
+
         with self.assertRaisesRegex(ServiceValidationError, "end must be on or after"):
             await self.service(
                 "wittcam",
@@ -386,6 +391,9 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         )
         await self.status_poll()
         self.assertIn("No daylight photos", self.notification("wittcam_export"))
+        await self.stop_core()
+        await self.start_core()
+        self.assertEqual(self.notification("wittcam_export"), "")
 
         for fields in (
             {"start_date": "2026-06-14"},

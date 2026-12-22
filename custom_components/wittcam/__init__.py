@@ -62,7 +62,9 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     client = WittcamClient(
         async_get_clientsession(hass), app[CONF_HOST], app[CONF_API_TOKEN]
     )
-    hass.data[DOMAIN] = WittcamNotifications(hass, client)
+    notifications = WittcamNotifications(hass, client)
+    await notifications.async_load()
+    hass.data[DOMAIN] = notifications
 
     entries = hass.config_entries.async_entries(DOMAIN)
     if entries:
