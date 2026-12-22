@@ -19,6 +19,7 @@ from .client import AppError, AppStatus, WittcamClient
 from .const import CONF_API_TOKEN, DOMAIN
 from .render import (
     SERVICE_AVAILABLE_DAYS,
+    SERVICE_CANCEL_TIMELAPSE,
     SERVICE_RENDER_TIMELAPSE,
     WittcamNotifications,
 )
@@ -143,5 +144,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
     hass.services.async_remove(DOMAIN, SERVICE_RENDER_TIMELAPSE)
+    hass.services.async_remove(DOMAIN, SERVICE_CANCEL_TIMELAPSE)
     hass.services.async_remove(DOMAIN, SERVICE_AVAILABLE_DAYS)
     return True

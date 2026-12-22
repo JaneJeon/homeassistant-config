@@ -52,8 +52,8 @@ class WittcamCalendar extends HTMLElement {
         #calendar p,#summary,#recovery-note {margin:10px 0 2px;color:var(--muted);line-height:1.45}
         label {display:flex;align-items:center;gap:8px;min-height:42px}
         input {width:18px;height:18px;margin:0}
-        #make,#watch {width:100%;margin:12px 0 4px}
-        #watch,#retry {color:var(--accent)}
+        #make,#watch,#cancel {width:100%;margin:12px 0 4px}
+        #watch,#retry,#cancel {color:var(--accent)}
         #status:not(:empty),#error:not(:empty) {margin-top:10px;line-height:1.5}
         #error {color:var(--error-color)}
         video {display:block;width:100%;max-height:60vh;background:#000;border-radius:10px;margin-top:12px}
@@ -89,6 +89,7 @@ class WittcamCalendar extends HTMLElement {
           <small>Replaces the last custom video. Your photos stay saved.</small>
         </div>
         <div id="status" role="status"></div>
+        <button id="cancel" hidden>Cancel this time-lapse</button>
         <div id="error" role="alert"></div>
         <button id="retry" hidden>Reload dates</button>
         <button id="watch" hidden>Watch latest time-lapse</button>
@@ -149,6 +150,7 @@ class WittcamCalendar extends HTMLElement {
     };
     this.$("#daily").onchange = () => this.draw();
     this.$("#make").onclick = () => this.submit();
+    this.$("#cancel").onclick = () => this.cancel();
     this.$("#retry").onclick = () => this.load();
     this.$("#watch").onclick = () => this.watch();
     this.onVisible = () => {
@@ -195,7 +197,7 @@ class WittcamCalendar extends HTMLElement {
     this.bound = true;
     const a = sensor?.attributes;
     if (this.pending && a?.export_id === this.pending) this.pending = null;
-    if (this.playing && this.playing !== a?.export_id) this.clearVideo();
+    if (this.playing && this.playing !== this.latest) this.clearVideo();
     if (!this.$("#dialog").open) return;
     if (refresh) this.load();
     else this.draw();
@@ -329,16 +331,25 @@ class WittcamCalendar extends HTMLElement {
         ? "Choose a first day with photos."
         : "Choose the last day. For one day, tap the first day again.";
   }
+  get phase() {
+    if (this.sending || this.pending) return "sending";
+    const a = this.sensor?.attributes;
+    return a?.export_phase ?? a?.export_state;
+  }
   get busy() {
+    return ["sending", "waiting", "queued", "running"].includes(this.phase);
+  }
+  // The export that Latest.mp4 holds. Rendering a new one leaves it playable.
+  get latest() {
+    const a = this.sensor?.attributes;
     return (
-      this.sending ||
-      this.pending ||
-      ["queued", "running"].includes(this.sensor?.attributes.export_state)
+      a?.latest_export_id ?? (a?.export_state === "complete" && a.export_id)
     );
   }
   draw() {
     const ready = !!this.dates?.length;
     const a = this.sensor?.attributes;
+    const phase = this.phase;
     const offline = !a?.export_state || this.sensor.state === "unavailable";
     this.$("#zone").textContent = ready
       ? this.zone
@@ -402,31 +413,39 @@ class WittcamCalendar extends HTMLElement {
             (daily.checked
               ? "Uses the original near-noon photos for those dates."
               : "Frames come from saved videos. Daylight selection is approximate and capture times are unknown.");
-      this.$("#make").disabled =
-        !!this.busy || this.loading || !count || offline;
+      this.$("#make").disabled = this.busy || this.loading || !count || offline;
     }
-    this.$("#make").textContent = this.busy
-      ? "Creating time-lapse…"
-      : "Create time-lapse";
+    this.$("#make").textContent =
+      {
+        sending: "Creating time-lapse…",
+        waiting: "Waiting for the renderer…",
+        queued: "Queued…",
+        running: "Rendering…",
+      }[phase] ?? "Create time-lapse";
     this.$("#status").textContent =
       ready && offline
         ? "Waiting for WittCam to reconnect…"
         : this.busy
-          ? "You can close this dialog. Home Assistant will notify you."
+          ? (phase === "waiting"
+              ? "The renderer can’t be reached. The video starts by itself when it’s back. "
+              : phase === "queued"
+                ? "Your video is next. "
+                : "") +
+            "You can close this dialog. Home Assistant will notify you."
           : a?.export_state === "failed"
             ? a.export_message.split("\n")[0]
             : "";
     this.$("#error").textContent = [this.submissionError, this.error]
       .filter(Boolean)
       .join(" ");
-    this.$("#watch").textContent = this.submissionError
-      ? "Watch previous time-lapse"
-      : "Watch latest time-lapse";
-    this.$("#watch").hidden =
-      offline ||
-      !!this.busy ||
-      a?.export_state !== "complete" ||
-      !!this.playing;
+    this.$("#cancel").hidden =
+      offline || !["waiting", "queued"].includes(phase) || !a.export_phase;
+    this.$("#cancel").disabled = !!this.cancelling;
+    this.$("#watch").textContent =
+      this.submissionError || this.busy || phase === "failed"
+        ? "Watch previous time-lapse"
+        : "Watch latest time-lapse";
+    this.$("#watch").hidden = offline || !this.latest || !!this.playing;
   }
   clearVideo() {
     this.playbackRequest++;
@@ -439,14 +458,13 @@ class WittcamCalendar extends HTMLElement {
   }
   async watch() {
     this.error = "";
-    const id = this.sensor.attributes.export_id;
+    const id = this.latest;
     const request = ++this.playbackRequest;
     const current = () =>
       request === this.playbackRequest &&
-      id === this.sensor?.attributes.export_id &&
+      id === this.latest &&
       this.$("#dialog").open &&
-      this.isConnected &&
-      !this.busy;
+      this.isConnected;
     try {
       const { url } = await this.ha.callWS({
         type: "media_source/resolve_media",
@@ -475,6 +493,26 @@ class WittcamCalendar extends HTMLElement {
       this.draw();
     }
   }
+  async cancel() {
+    this.error = "";
+    this.submissionError = "";
+    this.cancelling = true;
+    this.draw();
+    try {
+      await this.ha.callWS({
+        type: "call_service",
+        domain: "wittcam",
+        service: "cancel_timelapse",
+        service_data: { id: this.sensor.attributes.export_id },
+      });
+    } catch (error) {
+      this.submissionError =
+        error.message || "Couldn’t cancel the time-lapse. Try again.";
+    } finally {
+      this.cancelling = false;
+      this.draw();
+    }
+  }
   async submit() {
     if (this.busy || this.$("#make").disabled) return;
     this.error = "";
@@ -489,7 +527,6 @@ class WittcamCalendar extends HTMLElement {
         end_date: this.end,
         daily: this.$("#daily").checked,
       });
-      this.clearVideo();
       if (this.sensor?.attributes.export_id === previous) {
         this.pending = id;
         setTimeout(() => {

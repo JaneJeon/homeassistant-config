@@ -90,6 +90,7 @@ class FakeWittcamApp:
                 web.get("/v1/status", self.get_status),
                 web.get("/v1/days", self.get_days),
                 web.post("/v1/calendar-exports", self.submit),
+                web.delete("/v1/exports/{id}", self.cancel),
             ]
         )
         self.runner = web.AppRunner(app)
@@ -138,6 +139,14 @@ class FakeWittcamApp:
         self.exports.append(fields)
         self.export_status("queued", "Export queued with the selected dates.")
         return web.json_response({"id": self.status["export"]["id"]}, status=202)
+
+    async def cancel(self, request):
+        export = self.status["export"]
+        if export["id"] != request.match_info["id"] or export["state"] != "queued":
+            return web.json_response({"error": "It already renders."}, status=409)
+        self.export_status("idle", "Export cancelled.")
+        self.status["export_phase"] = "cancelled"
+        return web.Response(status=204)
 
     def export_status(self, state, message, count=0):
         self.status["export"] = {
@@ -299,6 +308,7 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         entry_id = self.entry.entry_id
         self.assertTrue(await self.hass.config_entries.async_unload(entry_id))
         self.assertFalse(self.hass.services.has_service("wittcam", "render_timelapse"))
+        self.assertFalse(self.hass.services.has_service("wittcam", "cancel_timelapse"))
         self.assertFalse(self.hass.services.has_service("wittcam", "available_days"))
         self.assertTrue(await self.hass.config_entries.async_setup(entry_id))
         self.assertTrue(self.hass.services.has_service("wittcam", "render_timelapse"))
@@ -411,6 +421,57 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse((self.root / ".storage/wittcam").exists())
         self.assertNotIn(("GET", "/v1/snapshot"), self.app.requests)
+
+    async def test_waiting_cancelling_and_the_previous_video(self):
+        def export_attributes():
+            attributes = self.hass.states.get("sensor.wittcam_last_capture").attributes
+            return [
+                attributes[name]
+                for name in ("export_state", "export_phase", "latest_export_id")
+            ]
+
+        await self.start_core()
+        # WittCam 1.2.0 reports no phases.
+        self.assertEqual(export_attributes(), ["idle", "idle", ""])
+        self.app.export_status("complete", "Exported 3 photos.", 3)
+        await self.status_poll()
+        self.assertEqual(export_attributes(), ["complete", "complete", "0"])
+
+        latest = {"id": "0", "message": "Exported 3 photos.", "count": 3}
+        self.app.status.update(export_phase="waiting", latest_export=latest)
+        dates = {"start_date": "2026-06-12", "end_date": "2026-06-12"}
+        await self.service("wittcam", "render_timelapse", **dates)
+        # The card sees the new export at once, without waiting for the next poll.
+        self.assertEqual(export_attributes(), ["queued", "waiting", "0"])
+        self.assertIn("Export queued", self.notification("wittcam_export"))
+
+        with self.assertRaisesRegex(ServiceValidationError, "already renders"):
+            await self.service("wittcam", "cancel_timelapse", id="7")
+        for bad_id in ("", "../status", None):
+            with self.assertRaises(vol.Invalid):
+                await self.service("wittcam", "cancel_timelapse", id=bad_id)
+        # A refused cancellation also shows the current state.
+        self.app.status["export_phase"] = "queued"
+        with self.assertRaisesRegex(ServiceValidationError, "already renders"):
+            await self.service("wittcam", "cancel_timelapse", id="7")
+        self.assertEqual(export_attributes(), ["queued", "queued", "0"])
+        await self.service("wittcam", "cancel_timelapse", id="1")
+        self.assertEqual(export_attributes(), ["idle", "cancelled", "0"])
+        self.assertEqual(self.notification("wittcam_export"), "")
+
+        for wrong in (
+            {"export_phase": "paused"},
+            {"export_phase": None},
+            {"latest_export": "0"},
+            {"latest_export": {}},
+            {"latest_export": {"id": 1}},
+        ):
+            with self.subTest(wrong), patch.dict(self.app.status, wrong):
+                await self.status_poll()
+                self.assertFalse(self.entry.runtime_data.status.last_update_success)
+        self.app.status["latest_export"] = None
+        await self.status_poll()
+        self.assertEqual(export_attributes(), ["idle", "cancelled", ""])
 
     async def test_status_reports_errors_and_recovers(self):
         await self.start_core()

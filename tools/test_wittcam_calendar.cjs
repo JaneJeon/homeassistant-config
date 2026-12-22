@@ -102,7 +102,144 @@ test("defaults, disabled dates, gaps, refresh during selection and playback pend
     { ...requests[0].service_data },
     { start_date: first, end_date: last, daily: false },
   );
+  // The previous video stays available until the new one replaces it.
+  assert.equal(card.$("#make").textContent, "Creating time-lapse…");
+  assert.equal(card.$("#watch").hidden, false);
+  assert.equal(card.$("#watch").textContent, "Watch previous time-lapse");
+});
+
+test("each phase says what happens, and only a waiting export can be cancelled", async () => {
+  const { card, requests } = fixture();
+  await card.load();
+  const show = (export_phase, latest_export_id = "old") => {
+    const export_state =
+      { waiting: "queued", cancelled: "idle" }[export_phase] ?? export_phase;
+    card.sensor = {
+      state: card.sensor.state,
+      attributes: {
+        export_id: "new",
+        export_state,
+        export_phase,
+        latest_export_id,
+        export_message: "Export failed. Broken photo\n\nDates",
+      },
+    };
+    card.draw();
+    return {
+      make: card.$("#make").textContent,
+      disabled: card.$("#make").disabled,
+      status: card.$("#status").textContent,
+      cancel: !card.$("#cancel").hidden,
+      watch: card.$("#watch").hidden ? "" : card.$("#watch").textContent,
+    };
+  };
+  const previous = "Watch previous time-lapse";
+  const close = "You can close this dialog. Home Assistant will notify you.";
+  assert.deepEqual(show("waiting"), {
+    make: "Waiting for the renderer…",
+    disabled: true,
+    status:
+      "The renderer can’t be reached. The video starts by itself when it’s back. " +
+      close,
+    cancel: true,
+    watch: previous,
+  });
+  assert.deepEqual(show("queued"), {
+    make: "Queued…",
+    disabled: true,
+    status: "Your video is next. " + close,
+    cancel: true,
+    watch: previous,
+  });
+  assert.deepEqual(show("running"), {
+    make: "Rendering…",
+    disabled: true,
+    status: close,
+    cancel: false,
+    watch: previous,
+  });
+  const ready = { make: "Create time-lapse", disabled: false, cancel: false };
+  assert.deepEqual(show("failed"), {
+    ...ready,
+    status: "Export failed. Broken photo",
+    watch: previous,
+  });
+  assert.deepEqual(show("cancelled"), {
+    ...ready,
+    status: "",
+    watch: "Watch latest time-lapse",
+  });
+  assert.deepEqual(show("complete", "new"), {
+    ...ready,
+    status: "",
+    watch: "Watch latest time-lapse",
+  });
+  assert.equal(show("running", "").watch, "");
+
+  show("queued");
+  await card.cancel();
+  assert.equal(requests[0].service, "cancel_timelapse");
+  assert.equal(requests[0].service_data.id, "new");
+  card.ha.callWS = async () => {
+    throw new Error("It already renders.");
+  };
+  await card.cancel();
+  assert.equal(card.$("#error").textContent, "It already renders.");
+  assert.equal(card.$("#cancel").disabled, false);
+});
+
+test("an app without phases still works", async () => {
+  const { card } = fixture();
+  await card.load();
+  assert.equal(card.$("#watch").textContent, "Watch latest time-lapse");
+  card.sensor.attributes.export_state = "queued";
+  card.draw();
+  assert.ok(card.$("#cancel").hidden);
   assert.ok(card.$("#watch").hidden);
+  assert.ok(card.$("#make").disabled);
+});
+
+test("the previous video keeps playing until the new one replaces it", async () => {
+  const { card } = fixture();
+  card.isConnected = true;
+  card.$("#dialog").open = true;
+  const video = card.$("video");
+  video.scrollIntoView = () => {};
+  video.play = async () => {};
+  const update = (changes) => {
+    card.ha.states = {
+      sensor: {
+        state: card.sensor.state,
+        attributes: { ...card.sensor.attributes, ...changes },
+      },
+    };
+    card.sync();
+  };
+  const callWS = card.ha.callWS;
+  card.ha.callWS = async (request) =>
+    request.type === "media_source/resolve_media"
+      ? { url: "/media/latest.mp4" }
+      : callWS(request);
+  card.ha.states = { sensor: card.sensor };
+  card.setConfig({ entity: "sensor" });
+  await new Promise(setImmediate);
+  update({ latest_export_id: "old", export_phase: "complete" });
+  await card.watch();
+  assert.equal(video.hidden, false);
+  update({
+    export_id: "new",
+    export_state: "running",
+    export_phase: "running",
+  });
+  assert.equal(video.hidden, false);
+  assert.ok(card.$("#watch").hidden);
+  update({
+    export_state: "complete",
+    export_phase: "complete",
+    latest_export_id: "new",
+  });
+  assert.ok(video.hidden);
+  assert.equal(card.$("#watch").hidden, false);
 });
 
 test("one day, moving the first day forward, expiry and empty archive", async () => {

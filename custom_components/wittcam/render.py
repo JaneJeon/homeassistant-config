@@ -12,6 +12,7 @@ from .client import AppError, AppStatus, ExportStatus, WittcamClient
 from .const import DOMAIN
 
 SERVICE_RENDER_TIMELAPSE = "render_timelapse"
+SERVICE_CANCEL_TIMELAPSE = "cancel_timelapse"
 SERVICE_AVAILABLE_DAYS = "available_days"
 _EXPORT_NOTIFICATION = "wittcam_export"
 _TIMELAPSE_NOTIFICATION = "wittcam_timelapse"
@@ -39,6 +40,12 @@ _FIELDS = vol.Schema(
 )
 
 
+_CANCEL_FIELDS = vol.Schema(
+    {vol.Required("id"): vol.All(cv.string, vol.Match(r"^[0-9A-Za-z]+$"))},
+    extra=vol.PREVENT_EXTRA,
+)
+
+
 class WittcamNotifications:
     def __init__(self, hass: HomeAssistant, client: WittcamClient) -> None:
         self.hass = hass
@@ -56,6 +63,13 @@ class WittcamNotifications:
             self.async_submit,
             schema=_FIELDS,
             supports_response=SupportsResponse.OPTIONAL,
+        )
+
+        self.hass.services.async_register(
+            DOMAIN,
+            SERVICE_CANCEL_TIMELAPSE,
+            self.async_cancel,
+            schema=_CANCEL_FIELDS,
         )
 
         self.hass.services.async_register(
@@ -82,7 +96,23 @@ class WittcamNotifications:
 
         self._last_export = ExportStatus(job_id, "queued", "Export queued.")
         self._async_notify_export(self._last_export.message)
+        await self._async_refresh()
         return {"id": job_id}
+
+    async def async_cancel(self, call: ServiceCall) -> None:
+        try:
+            await self.client.async_cancel_export(call.data["id"])
+        except AppError as err:
+            if err.status == 409:
+                raise ServiceValidationError(str(err)) from err
+            raise HomeAssistantError(str(err)) from err
+        finally:
+            await self._async_refresh()
+
+    async def _async_refresh(self) -> None:
+        """Show the new state of an export without waiting for the next poll."""
+        for entry in self.hass.config_entries.async_loaded_entries(DOMAIN):
+            await entry.runtime_data.status.async_refresh()
 
     @callback
     def async_show_status(self, status: AppStatus) -> None:
@@ -96,7 +126,9 @@ class WittcamNotifications:
         previous = self._last_export
         self._last_export = export
         if export.state == "idle":
-            if previous and previous.state in ("queued", "running"):
+            if status.export_phase == "cancelled":
+                persistent_notification.async_dismiss(self.hass, _EXPORT_NOTIFICATION)
+            elif previous and previous.state in ("queued", "running"):
                 self._async_notify_export(
                     "The app stopped tracking the export before reporting a result."
                 )

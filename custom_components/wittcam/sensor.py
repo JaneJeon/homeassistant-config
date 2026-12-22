@@ -36,4 +36,6 @@ class WittcamLastCapture(CoordinatorEntity, SensorEntity):
             "export_state": export.state,
             "export_count": export.count,
             "export_message": export.message,
+            "export_phase": status.export_phase,
+            "latest_export_id": status.latest_export_id,
         }

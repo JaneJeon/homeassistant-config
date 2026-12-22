@@ -1,6 +1,16 @@
 available_days:
   name: List recording dates
   description: Return the camera time zone and the number of daylight photos on each available date.
+cancel_timelapse:
+  name: Cancel a time-lapse
+  description: Cancel a time-lapse that has not started to render.
+  fields:
+    id:
+      name: Export ID
+      description: The export_id attribute of the Last capture sensor.
+      required: true
+      selector:
+        text:
 render_timelapse:
   name: Create a time-lapse
   description: >-
