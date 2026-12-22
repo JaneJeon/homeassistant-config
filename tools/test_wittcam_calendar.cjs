@@ -121,7 +121,9 @@ test("each phase says what happens, and only a waiting export can be cancelled",
         export_state,
         export_phase,
         latest_export_id,
-        export_message: "Export failed. Broken photo\n\nDates",
+        export_message:
+          "Export failed. Broken photo\n\n2026-12-07 00:00:00 through " +
+          "2026-12-15 23:59:59 (America/Los_Angeles).",
       },
     };
     card.draw();
@@ -134,11 +136,13 @@ test("each phase says what happens, and only a waiting export can be cancelled",
     };
   };
   const previous = "Watch previous time-lapse";
+  const covers = "This time-lapse covers Dec 7, 2026 to Dec 15, 2026. ";
   const close = "You can close this dialog. Home Assistant will notify you.";
   assert.deepEqual(show("waiting"), {
     make: "Waiting for the renderer…",
     disabled: true,
     status:
+      covers +
       "The renderer can’t be reached. The video starts by itself when it’s back. " +
       close,
     cancel: true,
@@ -147,14 +151,14 @@ test("each phase says what happens, and only a waiting export can be cancelled",
   assert.deepEqual(show("queued"), {
     make: "Queued…",
     disabled: true,
-    status: "Your video is next. " + close,
+    status: covers + "Your video is next. " + close,
     cancel: true,
     watch: previous,
   });
   assert.deepEqual(show("running"), {
     make: "Rendering…",
     disabled: true,
-    status: close,
+    status: covers + close,
     cancel: false,
     watch: previous,
   });
@@ -175,6 +179,13 @@ test("each phase says what happens, and only a waiting export can be cancelled",
     watch: "Watch latest time-lapse",
   });
   assert.equal(show("running", "").watch, "");
+  card.sensor.attributes.export_message =
+    "Rendering.\n\n2026-12-15 00:00:00 through 2026-12-15 23:59:59 (UTC).";
+  card.draw();
+  assert.equal(
+    card.$("#status").textContent,
+    "This time-lapse covers Dec 15, 2026. " + close,
+  );
 
   show("queued");
   await card.cancel();
