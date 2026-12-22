@@ -50,6 +50,11 @@ Home Assistant's own automatic backup schedule makes one backup a day, at a time
 
 Share is included because it holds the Paperless documents and other application data.
 
+No backup goes on the Green's own disk (Jane, 2026-12-22). Backups go to Backblaze only. Two things would otherwise put one there:
+
+- An app's own Auto update toggle. Supervisor always asks for a backup of the app before it auto-updates it, and Home Assistant writes that backup to the Green's own disk. So those apps have Auto update off, and `packages/app_updates.yaml` updates them instead, with no backup, at 07:30 once that day's Backblaze backup is validated. To undo an update, restore the app from that backup.
+- An app updated by hand with a backup. Keep "Backup preference when updating" at "Skip backups" (Settings → System → Backups → App update backup), so an update dialog's "Keep backup of the last version" starts off. Leave it off. A partial backup made with no location also lands on the Green's disk.
+
 For an extra backup with the same settings, run the `backup.create_automatic` action. The `native_snapshot_backups` integration reads the exact B2 artifact. It checks that every listed app and folder is present and readable, and that Home Assistant and the Paperless media in Share have data. No app is required. A failed or unreadable app or folder cannot silently count as a current complete backup.
 
 Backup health uses `sensor.native_snapshot_backup_last_validated`. A completed upload is separate from content validation, and content validation is separate from a demonstrated full restore. See `custom_components/native_snapshot_backups/README.md` for the states and repeatable restore drill. Migration and recovery evidence belongs in the Craft session **VM and VL PagerDuty alerts — 2026-10-30**.
