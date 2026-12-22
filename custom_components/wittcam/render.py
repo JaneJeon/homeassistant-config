@@ -7,6 +7,7 @@ from homeassistant.components import persistent_notification
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.storage import Store
 
 from .client import AppError, AppStatus, ExportStatus, WittcamClient
 from .const import DOMAIN
@@ -54,6 +55,16 @@ class WittcamNotifications:
             ""  # Clear the previous notification on a healthy status.
         )
         self._last_export: ExportStatus | None = None
+        # The app keeps reporting its last export. Announce each result only once, also
+        # after a restart. The name .storage/wittcam is taken by the old photo archive.
+        self._store: Store[dict[str, str]] = Store(
+            hass, 1, f"{DOMAIN}_announced_export"
+        )
+        self._announced_id = ""
+
+    async def async_load(self) -> None:
+        if data := await self._store.async_load():
+            self._announced_id = data["id"]
 
     @callback
     def async_register(self) -> None:
@@ -133,6 +144,12 @@ class WittcamNotifications:
                     "The app stopped tracking the export before reporting a result."
                 )
             return
+
+        if export.state in ("complete", "failed"):
+            if export.id == self._announced_id:
+                return
+            self._announced_id = export.id
+            self._store.async_delay_save(lambda: {"id": self._announced_id})
 
         message = export.message
         if export.state == "complete":
