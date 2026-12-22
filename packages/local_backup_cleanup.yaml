@@ -1,0 +1,75 @@
+# Backups on the Green's own disk get deleted once nothing needs them.
+#
+# Jane (2026-12-22): local backups have no value once the app update is done,
+# so clean them up periodically.
+#
+# App updates leave a backup of the app on the Green's own disk. Supervisor's
+# auto update always asks for one (Supervisor 2026.12.4,
+# supervisor/misc/tasks.py), and an update by hand makes one when the dialog's
+# "Keep backup of the last version" is on. Home Assistant puts it in the default
+# backup location, which here is the Green's disk (Core 2026.12.3,
+# components/hassio/backup.py, backup_addon_before_update).
+#
+# Every hour, scripts/prune_local_backups.py deletes the local copy of every
+# backup that is at least 30 minutes old. It removes only Supervisor's ".local"
+# location, so it can't reach the Backblaze copies, which Home Assistant
+# uploads itself. It does nothing while a backup, restore or update runs: this
+# automation checks Home Assistant's side, and the script checks Supervisor's
+# jobs. The way back from a bad update is that morning's Backblaze backup.
+
+shell_command:
+  prune_local_backups: python3 /config/scripts/prune_local_backups.py
+
+input_boolean:
+  local_backup_cleanup_failing:
+    name: Local backup cleanup failing
+    icon: mdi:delete-alert
+
+automation:
+  - id: local_backup_cleanup
+    alias: Backups - delete local copies
+    description: >-
+      Every hour, deletes backups on the Green's own disk that are at least 30
+      minutes old, unless a backup or update is running. Backblaze copies are
+      not touched. Tells Jane once when it starts failing.
+    mode: single
+    triggers:
+      - trigger: time_pattern
+        minutes: "17"
+    conditions:
+      - condition: state
+        entity_id: sensor.backup_backup_manager_state
+        state: idle
+      - condition: template
+        value_template: >-
+          {{ states.update | selectattr('attributes.in_progress', 'eq', true)
+             | list | count == 0 }}
+    actions:
+      - action: shell_command.prune_local_backups
+        response_variable: result
+        continue_on_error: true
+      - if:
+          - condition: template
+            value_template: "{{ result is defined and result.returncode == 0 }}"
+        then:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.local_backup_cleanup_failing
+        else:
+          - if:
+              - condition: state
+                entity_id: input_boolean.local_backup_cleanup_failing
+                state: "off"
+            then:
+              - action: notify.send_message
+                target:
+                  entity_id: notify.telegram_bot_7842566738_7054392448
+                data:
+                  title: Local backup cleanup failing
+                  message: >-
+                    Backups on the Green's own disk are not being deleted.
+                    {{ (result.stdout ~ ' ' ~ result.stderr)
+                       if result is defined else 'The cleanup command did not run.' }}
+          - action: input_boolean.turn_on
+            target:
+              entity_id: input_boolean.local_backup_cleanup_failing
