@@ -44,6 +44,12 @@ jobs:
               /repo/tools/test_native_backup_overview.py
           done
 
+      - name: Internet alert replay checks
+        run: |
+          docker run --rm --network none -v "$PWD:/repo:ro" --entrypoint python3 \
+            "ghcr.io/home-assistant/home-assistant:$(tr -d '[:space:]' < .ha-version)" \
+            -W ignore /repo/tools/test_internet_health.py -v
+
       - name: WittCam camera, time-lapse, and runtime checks
         run: |
           for version in "$(tr -d '[:space:]' < .ha-version)" 2026.11.2; do
