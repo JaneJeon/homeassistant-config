@@ -25,10 +25,10 @@ jobs:
           docker run --rm --network none -v "$PWD:/repo:ro" --entrypoint python3 \
             ghcr.io/janejeon/victoria-logs:0.1.0 /repo/tools/test_native_snapshot_faults.py
 
-      - name: Native snapshot archive corruption checks
+      - name: Native snapshot archive corruption and restore command checks
         run: |
           docker run --rm -v "$PWD:/repo:ro" -w /repo python:3.14-slim \
-            sh -c 'pip install --disable-pip-version-check pytest==9.2.0 securetar==2026.10.0 && python -m pytest -q tools/test_native_snapshot_archive.py'
+            sh -c 'pip install --disable-pip-version-check pytest==9.2.0 securetar==2026.10.0 && python -m pytest -q tools/test_native_snapshot_archive.py tools/test_verify_native_restore_cli.py'
 
       - name: Native backup integration compatibility
         run: |

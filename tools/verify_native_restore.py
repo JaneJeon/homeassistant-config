@@ -22,7 +22,10 @@ from uuid import uuid4
 from urllib.parse import urlencode, quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
-SLUGS = ("894a6dc5_victoria-metrics", "894a6dc5_victoria-logs")
+# Apps that get checks beyond being installed, when the backup contains them.
+HISTORY_APPS = {"metrics": "894a6dc5_victoria-metrics", "logs": "894a6dc5_victoria-logs"}
+CHECKED_APPS = (*HISTORY_APPS.values(), "ca5234a0_paperless-ngx")
+HISTORY_QUERIES = {("metrics", 1), ("metrics", 7), ("metrics", 30), ("logs", 1), ("logs", 7)}
 CHUNK = 1024 * 1024
 
 
@@ -77,7 +80,11 @@ def load_validator():
 def validate(path, key, backup_id):
     validator = load_validator()
     with open(path, "rb") as stream:
-        return validator.validate_archive(stream, password=key, expected_backup_id=backup_id)
+        try:
+            return validator.validate_archive(stream, password=key, expected_backup_id=backup_id)
+        except validator.ValidationError as exc:
+            # Its messages are fixed text. They tell a missing component from a damaged one.
+            raise ProofError(str(exc)) from exc
 
 
 def digest(path):
@@ -112,7 +119,7 @@ def backup_metadata_from_archive(path):
                     break
                 if mode == "partial" and not app_slugs and not folders:
                     raise ProofError("Partial backup has no app or folder selection")
-                return {"backup_id": result, "core_version": homeassistant["version"], "mode": mode, "apps": app_slugs, "folders": folders}
+                return {"backup_id": result, "core_version": homeassistant["version"], "mode": mode, "apps": app_slugs, "app_versions": {app["slug"]: app.get("version") for app in apps}, "folders": folders}
     raise ProofError("Archive backup metadata is missing or invalid")
 
 
@@ -342,6 +349,84 @@ def restore_selection_arguments(metadata):
     return arguments
 
 
+def check_backup_listing(metadata, archive_members):
+    """Make sure that what the backup does not list is really absent from it.
+
+    The listing decides which checks apply. Supervisor lists an app or folder only
+    after saving it, so data without a listing is a failed save. A restore skips it.
+    """
+    listed = {"homeassistant", "supervisor", *metadata["apps"], *(folder.replace("/", "_") for folder in metadata["folders"])}
+    stored = {name.removesuffix(".gz").removesuffix(".tar") for name in archive_members if name.endswith((".tar", ".tar.gz"))}
+    if unlisted := sorted(stored - listed):
+        raise ProofError("Backup holds data it does not list, so saving it failed: " + ", ".join(unlisted))
+    if any(not isinstance(version, str) or not version for version in metadata["app_versions"].values()):
+        raise ProofError("Backup does not state the version of every app")
+
+
+def historical_queries(path, metadata):
+    """Return the captured queries. They must cover exactly the history apps in the backup.
+
+    Queries for an app that the backup lacks are the one sign that its save failed
+    without leaving a trace. So they stop the run instead of being skipped.
+    """
+    kinds = [kind for kind, slug in HISTORY_APPS.items() if slug in metadata["apps"]]
+    if path is None:
+        if kinds:
+            raise ProofError("--expectations is required, because this backup contains " + ", ".join(HISTORY_APPS[kind] for kind in kinds))
+        return []
+    expectations = json.loads(Path(path).read_text())
+    if not isinstance(expectations, dict) or expectations.get("schema_version") != 1 or not isinstance(expectations.get("queries"), list) or any(not isinstance(query, dict) for query in expectations["queries"]):
+        raise ProofError("Invalid historical expectations")
+    queries = expectations["queries"]
+    supplied = [(query.get("kind"), query.get("days_ago")) for query in queries]
+    required = {key for key in HISTORY_QUERIES if key[0] in kinds}
+    if len(set(supplied)) != len(supplied) or not required <= set(supplied) <= HISTORY_QUERIES:
+        raise ProofError("Historical expectations are incomplete")
+    if extra := [slug for kind, slug in HISTORY_APPS.items() if kind not in kinds and kind in dict(supplied)]:
+        raise ProofError("Expectations cover an app this backup does not contain: " + ", ".join(extra) + ". Either saving the app failed, or it was already removed. If it was removed, leave its queries out")
+    for query in queries:
+        if query.get("path") != ("/api/v1/query" if query["kind"] == "metrics" else "/select/logsql/query") or not isinstance(query.get("params"), dict) or not isinstance(query.get("skipped"), bool):
+            raise ProofError("Invalid historical query")
+        if query["skipped"] and (query["kind"], query["days_ago"]) != ("metrics", 30):
+            raise ProofError("A required historical query cannot be skipped")
+        if not query["skipped"] and query.get("expected") in (None, "0"):
+            raise ProofError("Historical expectation is empty")
+    return queries
+
+
+def installed_apps(base):
+    data = guest_json(base, "ha apps")
+    apps = data.get("addons") if isinstance(data, dict) else None
+    if not isinstance(apps, list) or any(not isinstance(app, dict) or not isinstance(app.get("slug"), str) for app in apps):
+        raise ProofError("Supervisor did not list the installed apps")
+    return {app["slug"]: {"version": app.get("version"), "state": app.get("state")} for app in apps}
+
+
+def check_absent_apps(installed, metadata):
+    """An app whose checks were dropped as absent must be absent from the guest too."""
+    if extra := [slug for slug in CHECKED_APPS if slug in installed and slug not in metadata["apps"]]:
+        raise ProofError("Guest has an app this backup does not contain: " + ", ".join(extra) + ". Use a fresh lab, or check which backup was restored")
+
+
+def check_installed_apps(installed, metadata):
+    if missing := [slug for slug in metadata["apps"] if slug not in installed]:
+        raise ProofError("Restored guest lacks apps the backup lists: " + ", ".join(missing))
+    if changed := [slug for slug in metadata["apps"] if installed[slug]["version"] != metadata["app_versions"][slug]]:
+        raise ProofError("Restored guest has other versions of: " + ", ".join(changed))
+    check_absent_apps(installed, metadata)
+
+
+def started_apps(base, slugs):
+    """Return the apps' details once all of them run. The caller retries until then."""
+    installed = installed_apps(base)
+    if missing := [slug for slug in slugs if slug not in installed]:
+        raise ProofError("Backed-up app is not installed: " + ", ".join(missing))
+    apps = {slug: guest_json(base, "ha apps info " + slug) for slug in slugs}
+    if stopped := [slug for slug, app in apps.items() if app.get("state") not in ("started", "running")]:
+        raise ProofError("Backed-up app is not started: " + ", ".join(stopped))
+    return apps
+
+
 def check_restore_cli_result(raw):
     try:
         payload = json.loads(raw)
@@ -361,7 +446,10 @@ def restore(args):
             guard_lab(root)
             key = private_file(args.key_file)
             ha_token = private_file(args.ha_token_file)
-            archive_metadata = backup_metadata_from_archive(args.archive)
+            try:
+                archive_metadata = backup_metadata_from_archive(args.archive)
+            except (tarfile.TarError, EOFError, ValueError) as exc:
+                raise ProofError("Archive backup metadata is missing or invalid") from exc
             backup_id = archive_metadata["backup_id"]
             report["backup_id"] = backup_id
             report["source_archive_sha256"] = digest(args.archive)
@@ -369,26 +457,20 @@ def restore(args):
             report["archive_validation"] = dataclasses.asdict(result)
             report["restore_selection"] = {"mode": archive_metadata["mode"], "homeassistant": True, "apps": archive_metadata["apps"], "folders": archive_metadata["folders"]}
             selection = " ".join(shlex.quote(arg) for arg in restore_selection_arguments(archive_metadata))
-            expectations = json.loads(Path(args.expectations).read_text())
-            if expectations.get("schema_version") != 1 or not isinstance(expectations.get("queries"), list):
-                raise ProofError("Invalid historical expectations")
-            queries = expectations["queries"]
-            expected_keys = {(kind, days) for kind, days in (("metrics", 1), ("metrics", 7), ("metrics", 30), ("logs", 1), ("logs", 7))}
-            if len(queries) != len(expected_keys) or {(q.get("kind"), q.get("days_ago")) for q in queries} != expected_keys:
-                raise ProofError("Historical expectations are incomplete")
-            for query in queries:
-                if query.get("path") != ("/api/v1/query" if query["kind"] == "metrics" else "/select/logsql/query") or not isinstance(query.get("params"), dict):
-                    raise ProofError("Invalid historical query")
-                if query.get("skipped") and (query["kind"], query["days_ago"]) != ("metrics", 30):
-                    raise ProofError("A required historical query cannot be skipped")
-                if not query.get("skipped") and query.get("expected") in (None, "0"):
-                    raise ProofError("Historical expectation is empty")
+            check_backup_listing(archive_metadata, result.components)
+            checked = [slug for slug in CHECKED_APPS if slug in archive_metadata["apps"]]
+            absent = [slug for slug in CHECKED_APPS if slug not in checked]
+            report["app_checks"] = {slug: "checked" if slug in checked else "not_in_backup" for slug in CHECKED_APPS}
+            queries = historical_queries(args.expectations, archive_metadata)
             base = ssh_base(root, args.ssh_key)
             report["phase"] = "isolation_before_upload"
             report["isolation_before_upload"] = probes(base)
             report["phase"] = "configure_offline_supervisor"
             configure_offline_conditions(base, report)
             report["phase"] = "stage_archive"
+            if archive_metadata["mode"] == "partial":
+                # A partial restore leaves other apps in place. Find out before the long upload.
+                check_absent_apps(installed_apps(base), archive_metadata)
             print("Lab isolation verified; staging encrypted backup", flush=True)
             # Backup ID is restricted to a filename-safe alphabet above.
             destination = f"/mnt/data/supervisor/backup/{backup_id}.tar"
@@ -420,6 +502,7 @@ def restore(args):
             deadline = time.monotonic() + args.timeout
             ready = False
             finished = False
+            last_problem = "The restore command has not finished"
             while time.monotonic() < deadline:
                 try:
                     if not finished:
@@ -432,26 +515,31 @@ def restore(args):
                         else:
                             time.sleep(10)
                             continue
-                    core = guest_json(base, "ha core info")
-                    apps = {slug: guest_json(base, "ha apps info " + slug) for slug in (*SLUGS, "ca5234a0_paperless-ngx")}
+                    guest_json(base, "ha core info")
+                    apps = started_apps(base, checked)
                     core_state = ssh(base, "docker inspect --format '{{.State.Status}}' homeassistant").strip()
-                    if core_state == "running" and all(app.get("state") in ("started", "running") for app in apps.values()):
+                    if core_state == "running":
                         core_api = guest_core_config(base, ha_token, archive_metadata["core_version"])
                         ready = True
                         break
+                    last_problem = "Core container is not running"
                 except ProofError as exc:
                     if str(exc) in ("Home Assistant restore command failed", "Home Assistant restore command reported an error", "Restore CLI returned invalid JSON"):
                         raise
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    pass
+                    last_problem = str(exc)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    last_problem = type(exc).__name__
                 time.sleep(10)
             if not ready:
-                raise ProofError("Restore did not reach verified Core API and running app states before timeout")
+                raise ProofError(f"Restore did not reach verified Core API and running app states before timeout. Last problem: {last_problem}")
             report["core"] = core_api
             report["supervisor"] = version_summary(guest_json(base, "ha supervisor info"))
             report["os"] = version_summary(guest_json(base, "ha os info"))
             del ha_token
             report["apps"] = {slug: {key: app.get(key) for key in ("state", "version", "image")} for slug, app in apps.items()}
+            report["phase"] = "app_inventory"
+            report["installed_apps"] = installed_apps(base)
+            check_installed_apps(report["installed_apps"], archive_metadata)
             report["isolation_after_restore"] = probes(base)
             report["phase"] = "historical_queries"
             comparisons = []
@@ -468,13 +556,16 @@ def restore(args):
             # sorted by path, matching the archive validator's Paperless summary.
             report["phase"] = "paperless_inventory"
             media = "/mnt/data/supervisor/share/paperless/media"
-            script = f'''set -e; export LC_ALL=C; cd {media}; count=$(find . -type f | wc -l | tr -d ' '); digest=$(find . -type f | sort | while IFS= read -r f; do sha256sum "$f" | sed 's|  \\./|  /share/paperless/media/|'; done | sha256sum | cut -d' ' -f1); printf '%s %s\\n' "$count" "$digest"'''
+            script = f'''set -e; export LC_ALL=C; if [ ! -d {media} ]; then echo MISSING; exit 0; fi; cd {media}; count=$(find . -type f | wc -l | tr -d ' '); digest=$(find . -type f | sort | while IFS= read -r f; do sha256sum "$f" | sed 's|  \\./|  /share/paperless/media/|'; done | sha256sum | cut -d' ' -f1); printf '%s %s\\n' "$count" "$digest"'''
             output = ssh(base, script, timeout=180).strip().split()
+            if output == ["MISSING"]:
+                raise ProofError("Restored Paperless media folder is missing")
             if len(output) != 2 or not output[0].isdigit() or not re.fullmatch(r"[0-9a-f]{64}", output[1]):
                 raise ProofError("Invalid restored Paperless inventory")
             report["paperless"] = {"file_count": int(output[0]), "sha256": output[1], "matches": int(output[0]) == result.paperless_file_count and output[1] == result.paperless_sha256}
             if not report["paperless"]["matches"]:
-                raise ProofError("Restored Paperless media differs from archive")
+                same_count = report["paperless"]["file_count"] == result.paperless_file_count
+                raise ProofError("Restored Paperless media differs from archive: " + ("same number of files but different names or contents" if same_count else "different number of files"))
             report["phase"] = "complete"
             report["status"] = "passed"
         except KeyboardInterrupt:
@@ -489,6 +580,8 @@ def restore(args):
     if report["status"] != "passed":
         raise ProofError(report["failure"])
     print("Restore proof passed")
+    if absent:
+        print("Not checked, because this backup does not list the app: " + ", ".join(absent))
 
 
 def main():
@@ -504,8 +597,9 @@ def main():
     for option in ("metrics-url", "logs-url", "output"):
         cap.add_argument("--" + option, required=True)
     run = sub.add_parser("restore")
-    for option in ("lab-dir", "archive", "key-file", "ha-token-file", "ssh-key", "expectations", "report"):
+    for option in ("lab-dir", "archive", "key-file", "ha-token-file", "ssh-key", "report"):
         run.add_argument("--" + option, required=True)
+    run.add_argument("--expectations", help="output of capture; required when the backup contains a VictoriaMetrics or VictoriaLogs app")
     run.add_argument("--timeout", type=int, default=3600)
     args = parser.parse_args()
     try:
