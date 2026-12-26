@@ -147,7 +147,7 @@ Don't use Home Assistant's own `sensor.backup_last_successful_automatic_backup` 
 - `native_snapshot_backups.validate` accepts `backup_id` for an explicit recheck. It requires an administrator when called by a user.
 - `native_snapshot_backups.record_restore_test` accepts a validated `backup_id` and the SHA256 of an independently checked restore evidence report. Call it only after completing the actual isolated restore.
 
-New complete-home backups are checked after completion and retried after startup. Transport failures retry; invalid archive contents remain failures until explicitly rechecked or superseded by a newer valid backup. Retrieval unavailability has its own notification. Content and upload warnings must remain open until a newer complete archive passes.
+New complete-home backups are checked after completion and retried after startup. Transport failures retry; invalid archive contents remain failures until explicitly rechecked or superseded by a newer valid backup. A backup that B2 could not deliver is `unverified`, not `failed`, and has its own notification. Each problem of a backup is sent to Telegram once until a check of the newest backup passes, and again only if Telegram did not take the message. Content and upload warnings must remain open until a newer complete archive passes.
 
 ## Restore acceptance
 

@@ -163,7 +163,9 @@ class NativeBackupChecks:
         await self.store.async_save(self.data)
         self.changed()
 
-    async def alert(self, title: str, reason: str, notification_id="automatic_backup_problem") -> None:
+    async def alert(self, title: str, reason: str, notification_id="automatic_backup_problem") -> bool:
+        """Notify Jane, and return whether Telegram took the message."""
+        delivered = True
         for domain, service, data in (
             ("persistent_notification", "create", {
                 "notification_id": notification_id, "title": title,
@@ -179,6 +181,23 @@ class NativeBackupChecks:
                     await self.hass.services.async_call(domain, service, data, blocking=True)
                 except Exception:
                     _LOGGER.warning("Could not deliver native backup alert through %s", domain)
+                    delivered = delivered and domain != "notify"
+        return delivered
+
+    async def alert_once(self, title: str, reason: str, *notification_id: str) -> None:
+        """Notify Jane unless she was told the same since the last good check."""
+        told = self.data.setdefault("told", [])
+        if reason not in told and await self.alert(title, reason, *notification_id):
+            told.append(reason)
+
+    async def dismiss(self, notification_id: str) -> None:
+        if self.hass.services.has_service("persistent_notification", "dismiss"):
+            try:
+                await self.hass.services.async_call("persistent_notification", "dismiss", {
+                    "notification_id": notification_id,
+                }, blocking=True)
+            except Exception:
+                _LOGGER.warning("Could not dismiss native backup notification")
 
     async def validate(self, backup_id: str) -> dict:
         task = asyncio.current_task()
@@ -237,29 +256,37 @@ class NativeBackupChecks:
                 raise
             except Exception as exc:
                 transport_failed = reader is not None and reader.transport_failed
-                report.update(status="failed", error=("B2 download interrupted" if transport_failed else self.reason(exc)),
-                              retryable=transport_failed or not isinstance(exc, ValidationError))
+                retryable = transport_failed or not isinstance(exc, ValidationError)
+                # A backup that could not be read is not a bad backup.
+                report.update(status="unverified" if retryable else "failed", retryable=retryable,
+                              error="B2 download interrupted" if transport_failed else self.reason(exc))
             finally:
                 self.checking_id = None
                 self.changed()
-            report["timing"] = self.check_timing(began, started_at, reader, self.data["attempts"].get(backup_id))
-            self.data["attempts"][backup_id] = report
+            prior = self.data["attempts"].get(backup_id)
+            report["timing"] = self.check_timing(began, started_at, reader, prior)
             self.data.pop("pending", None)
+            if report["retryable"] and prior and prior["status"] == "failed" and not prior.get("retryable"):
+                # Known bad contents stay bad while B2 cannot be read.
+                await self.save()
+                return report
+            self.data["attempts"][backup_id] = report
             latest = _time(self.data.get("latest_created_at")) or _MIN_TIME
             if created >= latest:
                 self.data.update(latest_created_at=created.isoformat(), latest_backup_id=backup_id, status=report["status"])
-                if report["status"] == "failed":
-                    self.data["last_error"] = report["error"]
-                    await self.alert("Backup content validation failed", f"Backup {backup_id}: {report['error']}")
-                else:
+                if report["status"] == "valid":
                     self.data.pop("last_error", None)
-                    if self.hass.services.has_service("persistent_notification", "dismiss"):
-                        try:
-                            await self.hass.services.async_call("persistent_notification", "dismiss", {
-                                "notification_id": "automatic_backup_problem",
-                            }, blocking=True)
-                        except Exception:
-                            _LOGGER.warning("Could not dismiss native backup notification")
+                    self.data.pop("told", None)
+                    await self.dismiss("native_backup_not_checked")
+                    await self.dismiss("automatic_backup_problem")
+                else:
+                    self.data["last_error"] = report["error"]
+                    problem = f"Backup {backup_id}: {report['error']}"
+                    if report["retryable"]:
+                        await self.alert_once("Backup not checked yet", problem, "native_backup_not_checked")
+                    else:
+                        await self.dismiss("native_backup_not_checked")
+                        await self.alert_once("Backup content validation failed", problem)
             await self.save()
             return report
 

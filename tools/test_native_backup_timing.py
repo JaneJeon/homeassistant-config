@@ -482,7 +482,7 @@ class TimingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.checks.data['last_validated'], validated)
         self.assertNotEqual(self.checks.data['last_validated_id'], self.run_data['backup_id'])
         self.assertIsNone(self.check_duration.native_value)
-        self.assertEqual(self.check_duration.extra_state_attributes['outcome'], 'failed')
+        self.assertEqual(self.check_duration.extra_state_attributes['outcome'], 'unverified')
 
     async def test_older_backup_checked_right_after_the_run_is_not_taken_for_it(self):
         self.b2.store(entry('older', '2026-01-02T00:00:00+00:00', home=True))
@@ -575,7 +575,7 @@ class TimingTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.b2, 'async_download_backup', side_effect=broken): await self.checks.scan()
         self.assertIsNone(self.check_duration.native_value)
         attributes = self.check_duration.extra_state_attributes
-        self.assertEqual((attributes['outcome'], attributes['limited_by'], attributes['stage_seconds']['wait_for_data']), ('failed', None, 300))
+        self.assertEqual((attributes['outcome'], attributes['limited_by'], attributes['stage_seconds']['wait_for_data']), ('unverified', None, 300))
         with self.check_of_ten_chunks(download=4): self.store_one(); await self.checks.scan()
         attributes = self.check_duration.extra_state_attributes
         self.assertEqual((attributes['outcome'], attributes['attempt'], attributes['backup_id']), ('valid', 2, 'one'))
