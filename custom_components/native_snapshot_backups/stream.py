@@ -3,6 +3,7 @@
 import asyncio
 from concurrent.futures import CancelledError as FutureCancelledError
 import threading
+import time
 
 
 class ReadAborted(Exception):
@@ -23,20 +24,41 @@ class AsyncDownloadReader:
         self.aborted = threading.Event()
         self.pending = None
         self.transport_failed = False
+        self.waited = 0.0  # Seconds the consumer waited for data
+        self.held = 0.0  # Seconds the download waited for the consumer, or was done before it
+        self.finished = None  # When the download was done
+        self.consumed = 0.0  # Seconds the consumer ran, waiting included
         self.producer = loop.create_task(self._produce())
 
     async def _produce(self):
         try:
             async for chunk in self.source:
                 if chunk:
-                    await self.queue.put(chunk)
+                    await self._put(chunk)
         except asyncio.CancelledError:
             raise
         except Exception:
             self.transport_failed = True
             await self.queue.put(DownloadError("B2 download interrupted"))
         else:
-            await self.queue.put(None)
+            await self._put(None)
+            self.finished = time.monotonic()
+
+    async def _put(self, item):
+        began = time.monotonic()
+        await self.queue.put(item)
+        self.held += time.monotonic() - began
+
+    def consume(self, function, **options):
+        """Run the blocking consumer in its thread and time it."""
+        began = time.monotonic()
+        try:
+            return function(self, **options)
+        finally:
+            ended = time.monotonic()
+            self.consumed = ended - began
+            if self.finished is not None:
+                self.held += ended - self.finished
 
     def read(self, size=-1):
         if size < 0:
@@ -48,6 +70,7 @@ class AsyncDownloadReader:
             if not self.buffer:
                 if self.exhausted:
                     break
+                began = time.monotonic()
                 self.pending = asyncio.run_coroutine_threadsafe(self.queue.get(), self.loop)
                 if self.aborted.is_set():
                     self.pending.cancel()
@@ -58,6 +81,7 @@ class AsyncDownloadReader:
                     raise ReadAborted from exc
                 finally:
                     self.pending = None
+                    self.waited += time.monotonic() - began
                 if isinstance(chunk, DownloadError):
                     raise chunk
                 if chunk is None:

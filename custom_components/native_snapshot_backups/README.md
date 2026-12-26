@@ -10,11 +10,87 @@ No app is required. A backup that contains apps, such as Paperless or the Victor
 
 The completed event and HA's built-in last-successful timestamp can advance despite an omitted app or folder. They are not the content-validation result. A deliberate partial backup does not replace a complete-home recovery point. A backup counts as complete-home when it includes Home Assistant and either was made with the automatic backup settings or lists the Share folder, including as a failed folder. The automatic check skips other backups, such as app-update backups and manual backups that leave out Share.
 
+## Where a backup spent its time
+
+Open `sensor.native_snapshot_backup_duration`. Its state is how long the last automatic backup took, and `slowest_stage` names the stage that took the most time. In this example it is the upload:
+
+```yaml
+state: 48 min
+outcome: completed
+slowest_stage: "Upload: 35 min 0 s (73%)"
+stages:
+  - "Starting: 3 s (0%)"
+  - "App repositories and preparation: 1 s (0%)"
+  - "Home Assistant: 2 min 30 s (5%)"
+  - "Apps: 4 min 0 s (8%)"
+  - "Folders: 6 min 0 s (13%)"
+  - "Finishing the file: 5 s (0%)"
+  - "Waiting for apps to restart: 20 s (1%)"
+  - "Upload: 35 min 0 s (73%)"
+  - "Deleting old backups: 0 s (0%)"
+failed_stage: null
+not_stored_in: []
+backup_id: 5a3b1e00
+```
+
+The stages add up to the state. `stage_seconds` has the same times as numbers, for templates. While a backup runs, `running` shows its current stage, and the other attributes keep the last result.
+
+### When there is no duration
+
+The state is unknown unless the backup completed and reached every place it was meant for.
+
+- `outcome: failed`: `failed_stage` says where. Don't rely on the `failed_reason` of Home Assistant's own backup event entity: it says `upload_failed` for every failure, even when the backup file was never created.
+- `outcome: completed`, but `not_stored_in` lists a place such as B2: Home Assistant calls a backup completed even when B2 was not available, so the upload is missing from the times.
+- `outcome: interrupted`: Home Assistant stopped during the backup. The finished stages keep their times. No slowest stage is named, because the one that was cut off may have been the slowest.
+
+### What the times mean
+
+Each stage lasts from the event that names it to the next event. Some stages hold more than their name says:
+
+- Home Assistant sends no event for a step of Supervisor that it doesn't know. The time of that step, and a failure in it, land on the stage before. With Core 2026.12.3 and Supervisor 2026.12.4 these steps are `supervisor_config`, after the folders, and `copy_additional_locations`, after the file is finished.
+- Upload covers reading the file from Supervisor, encrypting it if needed, sending it, and removing Supervisor's temporary copy.
+
+Only automatic backups are timed. These are the scheduled ones, those from `backup.create_automatic`, and the one before a Core update. Manual and app-update backups are ignored.
+
+### The content check
+
+The content check runs after the backup and is not part of its duration. `sensor.native_snapshot_backup_check_duration` times the check of the newest checked backup:
+
+```yaml
+state: 12 min
+outcome: valid
+limited_by: Download from B2
+stages:
+  - "Finding the backup and opening the download: 0 s (0%)"
+  - "Waiting for B2 data: 10 min 20 s (87%)"
+  - "Decrypting and checking (can overlap the download): 1 min 30 s (13%)"
+attempt: 1
+backup_id: 5a3b1e00
+```
+
+`limited_by` names the slow part. The archive is checked while it downloads, so there is no separate download time, and the longest line is not always the slow part.
+
+- `Download from B2`: the check ran out of data more than the download had to wait. A faster connection would shorten it.
+- `Decrypting and checking`: the download had to wait for the check. A faster connection would not help.
+
+The state and `limited_by` are unknown unless the backup passed. After a retry, the times are those of the last attempt only, and `attempt` is its number. `attempt` is empty for a backup that was first checked before these times existed.
+
+### Which backup the times belong to
+
+Compare `backup_id` on both sensors before you read them together. After a failed upload, for example, the check sensor still shows an older backup.
+
+Home Assistant's backup events carry no ID, and the job ID it returns is not the backup ID. But the backup manager adds each new backup to its own list right between the upload and the cleanup. If exactly one entry is new there, it is this backup. If there is none, or more than one, the duration is still shown, but `backup_id` and `not_stored_in` are `null`: nothing then links it to a check or says whether it reached B2.
+
+The lists of backups in B2 and in Supervisor can't be used for this. A backup made directly in Supervisor appears there without an event, and after a failed upload it can be the only new entry.
+
+Neither sensor affects backup health. Only a passed content check advances `sensor.native_snapshot_backup_last_validated`.
+
 ## States and actions
 
 - `sensor.native_snapshot_backup_status` reports validation state and the latest checked artifact or retrieval error.
 - `sensor.native_snapshot_backup_last_validated` is the creation time of the newest valid artifact, not the time a check ran. Rechecking older data cannot renew the 36-hour freshness clock.
 - `sensor.native_snapshot_backup_last_restore_test` records a separate full restore test and its evidence digest. Archive validation does not establish that restoration was demonstrated.
+- `sensor.native_snapshot_backup_duration` and `sensor.native_snapshot_backup_check_duration` show where the time went, as described above.
 - `native_snapshot_backups.validate` accepts `backup_id` for an explicit recheck. It requires an administrator when called by a user.
 - `native_snapshot_backups.record_restore_test` accepts a validated `backup_id` and the SHA256 of an independently checked restore evidence report. Call it only after completing the actual isolated restore.
 

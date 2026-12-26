@@ -368,6 +368,8 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.checks.data['restore_test']['backup_id'],'example')
 
     async def test_registered_sensors_reflect_dispatcher(self):
+        # Newer versions wait for the config entries before they load the entity registry.
+        self.hass.config_entries = SimpleNamespace(async_wait_initialized=AsyncMock())
         device_registry.async_setup(self.hass)
         await device_registry.async_load(self.hass, load_empty=True)
         await entity_registry.async_load(self.hass, load_empty=True)
@@ -375,10 +377,16 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         entities=[]
         await sensor.async_setup_platform(self.hass,{},entities.extend)
         await platform.async_add_entities(entities)
-        self.assertEqual(len(entities),3)
+        self.assertEqual(len(entities),5)
+        self.checks.data['last_run']={'started_at':'2026-10-30T12:00:00+00:00','ended_at':'2026-10-30T13:00:00+00:00','outcome':'completed','backup_id':None,'failed_agents':None,'stage':'cleaning_up','stage_started_at':'2026-10-30T12:59:00+00:00','stages':{'folders':600,'upload_to_agents':3000}}
         self.checks.data['status']='failed'; self.checks.data['last_error']='test failure'; self.checks.changed()
         await asyncio.sleep(0)
         self.assertEqual(self.hass.states.get('sensor.native_snapshot_backup_status').state,'failed')
         self.assertEqual(self.hass.states.get('sensor.native_snapshot_backup_status').attributes['last_error'],'test failure')
+        self.assertNotIn('slowest_stage', self.hass.states.get('sensor.native_snapshot_backup_status').attributes)
+        duration=self.hass.states.get('sensor.native_snapshot_backup_duration')
+        self.assertEqual((float(duration.state),duration.attributes['unit_of_measurement'],duration.attributes['device_class']),(60,'min','duration'))
+        self.assertEqual(duration.attributes['slowest_stage'],'Upload: 50 min 0 s (83%)')
+        self.assertEqual(self.hass.states.get('sensor.native_snapshot_backup_check_duration').state,'unknown')
 
 if __name__ == '__main__': unittest.main(verbosity=2)
