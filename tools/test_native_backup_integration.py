@@ -339,7 +339,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
             return chunks()
         with patch.object(self.agent, 'async_download_backup', side_effect=broken_download):
             report = await self.checks.validate('network')
-        self.assertEqual(report['status'], 'failed')
+        self.assertEqual(report['status'], 'unverified')
         self.assertTrue(report['retryable'], repr(report))
         self.assertNotIn('connection reset', report['error'])
         self.manager.async_get_backups.return_value=({'network': self.agent.backups['network']},{})
@@ -367,7 +367,73 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.call('record_restore_test', {'backup_id':'example','proof_sha256':'a'*64}, context=Context(user_id='admin'))
         self.assertEqual(self.checks.data['restore_test']['backup_id'],'example')
 
+    async def telegram(self):
+        """Record the Telegram messages, which can be made to fail."""
+        sent = []; self.telegram_fails = False
+        async def send(call):
+            if self.telegram_fails: raise RuntimeError('Telegram unavailable')
+            sent.append((call.data['title'], call.data['message']))
+        self.hass.services.async_register('notify', 'send_message', send)
+        return sent
+
+    def b2_is_readable(self, readable):
+        async def interrupted(key):
+            async def chunks():
+                yield b'partial'
+                raise RuntimeError('synthetic')
+            return chunks()
+        if readable: self.agent.__dict__.pop('async_download_backup', None)
+        else: self.agent.async_download_backup = interrupted
+
+    async def scans(self, count, *names):
+        self.manager.async_get_backups.return_value = ({name: backup(name, self.agent.backups[name].date) for name in names}, {})
+        for _ in range(count): await self.checks.scan()
+
+    async def test_unreadable_backup_is_not_called_bad(self):
+        sent = await self.telegram(); status = sensor.NativeBackupSensor(self.checks, 'status', 'Status')
+        bad = 'Declared or required backup component missing'
+        unread = lambda name: ('Backup not checked yet', f'Backup {name}: B2 download interrupted')
+        corrupt = lambda name: ('Backup content validation failed', f'Backup {name}: {bad}')
+        # B2 cannot be read: one message, however often the check is tried, also after a restart
+        self.add('first'); self.b2_is_readable(False); await self.scans(6, 'first')
+        self.assertEqual((sent, status.native_value), ([unread('first')], 'unverified'))
+        self.assertEqual(self.checks.data['attempts']['first']['status'], 'unverified')
+        await self.checks.load(); await self.scans(3, 'first')
+        self.assertEqual(sent, [unread('first')])
+        # It recovers without another message
+        self.b2_is_readable(True); await self.scans(3, 'first')
+        self.assertEqual((len(sent), status.native_value), (1, 'valid'))
+        self.assertEqual([d['notification_id'] for _, d in self.notices[-2:]], ['native_backup_not_checked', 'automatic_backup_problem'])
+        # B2 going away again after that is a new problem
+        self.b2_is_readable(False); await self.checks.validate('first'); await self.scans(3, 'first')
+        self.b2_is_readable(True); await self.scans(1, 'first')
+        self.assertEqual((sent, status.native_value), ([unread('first')] * 2, 'valid')); sent.pop()
+        # The same backup turns out to be bad when it is checked again
+        self.add('first', flaw='listed_missing_folder')
+        for _ in range(2): await self.checks.validate('first')
+        await self.scans(3, 'first')
+        self.assertEqual((sent[1:], status.native_value), ([corrupt('first')], 'failed'))
+        # B2 being away does not make a known bad backup look unchecked, or repeat its message
+        self.b2_is_readable(False); await self.checks.validate('first'); await self.scans(3, 'first')
+        self.assertEqual((len(sent), status.native_value, self.checks.data['last_error']), (2, 'failed', bad))
+        # The next backup has its own problems: first it cannot be read, then it is bad
+        self.add('second', '2026-10-31T12:00:00Z', flaw='listed_missing_folder'); await self.scans(4, 'first', 'second')
+        self.assertEqual((sent[2:], status.native_value), ([unread('second')], 'unverified'))
+        self.b2_is_readable(True); await self.scans(4, 'first', 'second')
+        self.assertEqual((sent[3:], status.native_value), ([corrupt('second')], 'failed'))
+        self.add('third', '2026-11-01T12:00:00Z', flaw='listed_missing_folder'); await self.scans(4, 'first', 'second', 'third')
+        self.assertEqual(sent[4:], [corrupt('third')])
+
+    async def test_undelivered_message_is_tried_again(self):
+        sent = await self.telegram(); self.telegram_fails = True
+        self.add('first'); self.b2_is_readable(False); await self.scans(3, 'first')
+        self.assertEqual(sent, [])
+        self.telegram_fails = False; await self.scans(3, 'first')
+        self.assertEqual(sent, [('Backup not checked yet', 'Backup first: B2 download interrupted')])
+
     async def test_registered_sensors_reflect_dispatcher(self):
+        # Newer versions wait for the config entries before they load the entity registry.
+        self.hass.config_entries = SimpleNamespace(async_wait_initialized=AsyncMock())
         device_registry.async_setup(self.hass)
         await device_registry.async_load(self.hass, load_empty=True)
         await entity_registry.async_load(self.hass, load_empty=True)
@@ -375,10 +441,16 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         entities=[]
         await sensor.async_setup_platform(self.hass,{},entities.extend)
         await platform.async_add_entities(entities)
-        self.assertEqual(len(entities),3)
+        self.assertEqual(len(entities),6)
+        self.checks.data['last_run']={'started_at':'2026-10-30T12:00:00+00:00','ended_at':'2026-10-30T13:00:00+00:00','outcome':'completed','backup_id':None,'failed_agents':None,'stage':'cleaning_up','stage_started_at':'2026-10-30T12:59:00+00:00','stages':{'folders':600,'upload_to_agents':3000}}
         self.checks.data['status']='failed'; self.checks.data['last_error']='test failure'; self.checks.changed()
         await asyncio.sleep(0)
         self.assertEqual(self.hass.states.get('sensor.native_snapshot_backup_status').state,'failed')
         self.assertEqual(self.hass.states.get('sensor.native_snapshot_backup_status').attributes['last_error'],'test failure')
+        self.assertNotIn('slowest_stage', self.hass.states.get('sensor.native_snapshot_backup_status').attributes)
+        duration=self.hass.states.get('sensor.native_snapshot_backup_duration')
+        self.assertEqual((float(duration.state),duration.attributes['unit_of_measurement'],duration.attributes['device_class']),(60,'min','duration'))
+        self.assertEqual(duration.attributes['slowest_stage'],'Upload: 50 min 0 s (83%)')
+        self.assertEqual(self.hass.states.get('sensor.native_snapshot_backup_check_duration').state,'unknown')
 
 if __name__ == '__main__': unittest.main(verbosity=2)

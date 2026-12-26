@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 import logging
 import re
+import time
 
 from homeassistant.components.backup import Folder, async_get_manager
 from homeassistant.components.backup.manager import BackupManagerState
@@ -23,6 +24,7 @@ from homeassistant.util import dt as dt_util
 
 from .archive import ValidationError, validate_archive
 from .stream import AsyncDownloadReader
+from .timing import RunRecorder
 
 DOMAIN = "native_snapshot_backups"
 SIGNAL = f"{DOMAIN}_updated"
@@ -60,6 +62,7 @@ class NativeBackupChecks:
         self.tasks: set[asyncio.Task] = set()
         self.validation_tasks: set[asyncio.Task] = set()
         self.checking_id: str | None = None
+        self.recorder: RunRecorder | None = None
 
     async def load(self) -> None:
         self.data = await self.store.async_load() or {
@@ -67,11 +70,26 @@ class NativeBackupChecks:
             "status": "unverified",
             "attempts": {},
         }
+        self.recorder = RunRecorder(self.manager, self.data)
         await self.store.async_save(self.data)
 
     @callback
     def changed(self) -> None:
         async_dispatcher_send(self.hass, SIGNAL)
+
+    @callback
+    def on_backup_event(self, event) -> None:
+        # The backup manager calls this in the middle of a backup and does not catch
+        # errors, so a mistake in the timing must not get out and fail the backup.
+        try:
+            if self.recorder.observe(event):
+                # Saved at each stage, because Home Assistant can stop at any moment.
+                self.store.async_delay_save(lambda: self.data)
+                self.changed()
+        except Exception:
+            _LOGGER.exception("Could not record the backup duration")
+        if event.manager_state == BackupManagerState.IDLE:
+            self.queue_scan()
 
     @callback
     def queue_scan(self, _=None) -> None:
@@ -145,7 +163,9 @@ class NativeBackupChecks:
         await self.store.async_save(self.data)
         self.changed()
 
-    async def alert(self, title: str, reason: str, notification_id="automatic_backup_problem") -> None:
+    async def alert(self, title: str, reason: str, notification_id="automatic_backup_problem") -> bool:
+        """Notify Jane, and return whether Telegram took the message."""
+        delivered = True
         for domain, service, data in (
             ("persistent_notification", "create", {
                 "notification_id": notification_id, "title": title,
@@ -161,6 +181,23 @@ class NativeBackupChecks:
                     await self.hass.services.async_call(domain, service, data, blocking=True)
                 except Exception:
                     _LOGGER.warning("Could not deliver native backup alert through %s", domain)
+                    delivered = delivered and domain != "notify"
+        return delivered
+
+    async def alert_once(self, title: str, reason: str, *notification_id: str) -> None:
+        """Notify Jane unless she was told the same since the last good check."""
+        told = self.data.setdefault("told", [])
+        if reason not in told and await self.alert(title, reason, *notification_id):
+            told.append(reason)
+
+    async def dismiss(self, notification_id: str) -> None:
+        if self.hass.services.has_service("persistent_notification", "dismiss"):
+            try:
+                await self.hass.services.async_call("persistent_notification", "dismiss", {
+                    "notification_id": notification_id,
+                }, blocking=True)
+            except Exception:
+                _LOGGER.warning("Could not dismiss native backup notification")
 
     async def validate(self, backup_id: str) -> dict:
         task = asyncio.current_task()
@@ -174,6 +211,9 @@ class NativeBackupChecks:
         async with self.lock:
             if self.stopping:
                 raise HomeAssistantError("Home Assistant is stopping")
+            # Taken after the lock: waiting for another check is not part of this one.
+            began, started_at = time.monotonic(), dt_util.utcnow()
+            reader = None
             agent_id, agent = self.agent()
             backup = await agent.async_get_backup(backup_id)
             if not backup:
@@ -197,7 +237,7 @@ class NativeBackupChecks:
                     stream = await agent.async_download_backup(backup_id)
                     reader = self.reader = AsyncDownloadReader(self.hass.loop, stream)
                     worker = self.hass.async_add_executor_job(partial(
-                        validate_archive, reader, password=password, expected_backup_id=backup_id,
+                        reader.consume, validate_archive, password=password, expected_backup_id=backup_id,
                     ))
                     try:
                         result = await asyncio.shield(worker)
@@ -215,31 +255,63 @@ class NativeBackupChecks:
                 await self.save()
                 raise
             except Exception as exc:
-                transport_failed = "reader" in locals() and reader.transport_failed
-                report.update(status="failed", error=("B2 download interrupted" if transport_failed else self.reason(exc)),
-                              retryable=transport_failed or not isinstance(exc, ValidationError))
+                transport_failed = reader is not None and reader.transport_failed
+                retryable = transport_failed or not isinstance(exc, ValidationError)
+                # A backup that could not be read is not a bad backup.
+                report.update(status="unverified" if retryable else "failed", retryable=retryable,
+                              error="B2 download interrupted" if transport_failed else self.reason(exc))
             finally:
                 self.checking_id = None
                 self.changed()
-            self.data["attempts"][backup_id] = report
+            prior = self.data["attempts"].get(backup_id)
+            report["timing"] = self.check_timing(began, started_at, reader, prior)
             self.data.pop("pending", None)
+            if report["retryable"] and prior and prior["status"] == "failed" and not prior.get("retryable"):
+                # Known bad contents stay bad while B2 cannot be read.
+                await self.save()
+                return report
+            self.data["attempts"][backup_id] = report
             latest = _time(self.data.get("latest_created_at")) or _MIN_TIME
             if created >= latest:
                 self.data.update(latest_created_at=created.isoformat(), latest_backup_id=backup_id, status=report["status"])
-                if report["status"] == "failed":
-                    self.data["last_error"] = report["error"]
-                    await self.alert("Backup content validation failed", f"Backup {backup_id}: {report['error']}")
-                else:
+                if report["status"] == "valid":
                     self.data.pop("last_error", None)
-                    if self.hass.services.has_service("persistent_notification", "dismiss"):
-                        try:
-                            await self.hass.services.async_call("persistent_notification", "dismiss", {
-                                "notification_id": "automatic_backup_problem",
-                            }, blocking=True)
-                        except Exception:
-                            _LOGGER.warning("Could not dismiss native backup notification")
+                    self.data.pop("told", None)
+                    await self.dismiss("native_backup_not_checked")
+                    await self.dismiss("automatic_backup_problem")
+                else:
+                    self.data["last_error"] = report["error"]
+                    problem = f"Backup {backup_id}: {report['error']}"
+                    if report["retryable"]:
+                        await self.alert_once("Backup not checked yet", problem, "native_backup_not_checked")
+                    else:
+                        await self.dismiss("native_backup_not_checked")
+                        await self.alert_once("Backup content validation failed", problem)
             await self.save()
             return report
+
+    @staticmethod
+    def check_timing(began: float, started_at: datetime, reader: AsyncDownloadReader | None, prior: dict | None) -> dict:
+        """Split one check into parts that add up to its whole duration.
+
+        The archive is checked while it downloads, so there is no separate download
+        time. The check thread either waits for data or works, and that can be split.
+        The larger part is not always the slow one: a download that lasts the whole
+        check can leave little waiting. What tells is which side waited for the other.
+        """
+        total = time.monotonic() - began
+        waited, worked = (reader.waited, reader.consumed - reader.waited) if reader else (0, 0)
+        stages = {"open_download": total - waited - worked}
+        limited_by = "open_download"
+        if reader:
+            stages |= {"wait_for_data": waited, "decrypt_and_check": worked}
+            if stages["open_download"] < waited + worked:
+                limited_by = "download" if waited >= reader.held else "decrypt_and_check"
+        # A report from before timing existed does not say how many checks it stands for.
+        attempt = 1 if prior is None else prior.get("timing", {}).get("attempt")
+        if prior is not None and attempt is not None:
+            attempt += 1
+        return {"started_at": started_at.isoformat(), "attempt": attempt, "stages": stages, "limited_by": limited_by}
 
     async def stop(self, _=None) -> None:
         self.stopping = True
@@ -282,12 +354,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     hass.services.async_register(DOMAIN, "validate", validate_service, supports_response=SupportsResponse.OPTIONAL)
     hass.services.async_register(DOMAIN, "record_restore_test", record_restore)
 
-    @callback
-    def on_backup_event(event) -> None:
-        if event.manager_state == BackupManagerState.IDLE:
-            checks.queue_scan()
-
-    remove_backup = checks.manager.async_subscribe_events(on_backup_event)
+    remove_backup = checks.manager.async_subscribe_events(checks.on_backup_event)
     remove_timer = async_track_time_interval(hass, checks.queue_scan, timedelta(minutes=5))
 
     async def stop(event) -> None:

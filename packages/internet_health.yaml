@@ -18,6 +18,14 @@
 # now the MikroTik router (192.168.88.1), and its loss comes from the
 # MikroTik Telemetry app as sensor.mikrotik_packet_loss (mikrotik_health.yaml).
 #
+# What each reading can say. All of them are taken on the Green:
+#   Green to router    sensor.mikrotik_packet_loss, one ping a second to the
+#                      router's LAN address, over the last minute.
+#   Green to internet  the two ping entries above. They cross the router, the
+#                      modem, the cable and Xfinity, and cannot tell those apart.
+#   Router to internet nothing in Home Assistant. The router's WAN readings here
+#                      (mikrotik_wan_overview.yaml) count bytes, not lost pings.
+#
 # Why the extra layer: when every ping in a check fails, the Ping integration
 # makes its packet-loss sensor "unavailable" and turns the binary sensor off,
 # instead of reporting 100%. A total outage would then show up as a gap in
@@ -28,6 +36,14 @@
 # template writes its state on every trigger, so a steady value still produces
 # a fresh sample for the 10-minute statistics. A state-based template would
 # go quiet on a steady value, and the statistics window would empty out.
+#
+# The price is that an old reading can be written again as if it were new:
+#   - When a check hangs, the ping entities keep their last value. A check takes
+#     30 to 60 seconds and the next starts 30 seconds later, so after 3 minutes
+#     without a result these sensors go unavailable.
+#   - At startup Home Assistant restores the value from before the restart, and
+#     it can count in the averages for 10 minutes. One restored 100% can hold the
+#     tile on that long. It does not repeat an alert that is still open.
 
 template:
   - triggers:
@@ -39,7 +55,9 @@ template:
         unit_of_measurement: "%"
         state_class: measurement
         icon: mdi:web
-        availability: "{{ states('binary_sensor.ping_google_dns') in ['on', 'off'] }}"
+        availability: >-
+          {{ states('binary_sensor.ping_google_dns') in ['on', 'off']
+             and now() - states.binary_sensor.ping_google_dns.last_reported < timedelta(minutes=3) }}
         state: >-
           {{ 100 if is_state('binary_sensor.ping_google_dns', 'off')
              else states('sensor.ping_google_dns_packet_loss') | float(none) }}
@@ -48,7 +66,9 @@ template:
         unit_of_measurement: "%"
         state_class: measurement
         icon: mdi:web
-        availability: "{{ states('binary_sensor.ping_cloudflare_dns') in ['on', 'off'] }}"
+        availability: >-
+          {{ states('binary_sensor.ping_cloudflare_dns') in ['on', 'off']
+             and now() - states.binary_sensor.ping_cloudflare_dns.last_reported < timedelta(minutes=3) }}
         state: >-
           {{ 100 if is_state('binary_sensor.ping_cloudflare_dns', 'off')
              else states('sensor.ping_cloudflare_dns_packet_loss') | float(none) }}
@@ -68,18 +88,29 @@ template:
         availability: >-
           {{ has_value('sensor.packet_loss_google_dns_10_min')
              and has_value('sensor.packet_loss_cloudflare_dns_10_min') }}
-        # The two "age_coverage_ratio" checks keep this off until each average
-        # holds at least five minutes of readings. After a restart or a config
-        # deploy the averages start empty, and one bad first reading (Home
-        # Assistant is busy reloading and its own pings time out) used to read
-        # as 3% or more on its own. That sent a false Telegram alert on
-        # 2026-11-28. In steady state the ratio sits near 0.9, so nothing
-        # changes there.
+        # Three answers, because too few readings are not an answer:
+        #   on       both averages are at 3% or more, over readings that span at
+        #            least five minutes. After a restart or a config deploy the
+        #            averages start empty, and one bad first reading (Home
+        #            Assistant is busy reloading and its own pings time out) used
+        #            to be enough. That sent a false Telegram alert on 2026-11-28.
+        #   off      at least one average is under 3%, and each holds at least five
+        #            minutes of readings. They are counted (6 of sampling_size 30
+        #            is 0.2), because a span also covers a gap in the middle.
+        #   unknown  neither. Results are back, but there are too few to judge by.
+        # In steady state each average holds 9 or 10 readings, so it is on or off.
+        # Only while Home Assistant is still starting does the tile repeat what it
+        # last saved, which can be an old off after a power cut.
         state: >-
-          {{ [states('sensor.packet_loss_google_dns_10_min') | float(0),
-              states('sensor.packet_loss_cloudflare_dns_10_min') | float(0)] | min >= 3
-             and [state_attr('sensor.packet_loss_google_dns_10_min', 'age_coverage_ratio') | float(0),
-                  state_attr('sensor.packet_loss_cloudflare_dns_10_min', 'age_coverage_ratio') | float(0)] | min >= 0.5 }}
+          {% set averages = ['sensor.packet_loss_google_dns_10_min',
+                             'sensor.packet_loss_cloudflare_dns_10_min'] %}
+          {% set loss = averages | map('states') | map('float', 0) | min %}
+          {% set span = averages | map('state_attr', 'age_coverage_ratio') | map('float', 0) | min %}
+          {% set count = averages | map('state_attr', 'buffer_usage_ratio') | map('float', 0) | min %}
+          {% if loss >= 3 and span >= 0.5 %}on
+          {% elif loss < 3 and count >= 0.2 %}off
+          {% else %}{{ none }}
+          {% endif %}
 
 sensor:
   - platform: statistics
@@ -102,20 +133,35 @@ sensor:
     precision: 1
 
 automation:
-  # Telegram when the Internet tile turns on, and again once it has been off
-  # for 15 minutes. Jane said yes to an alert at her 3% line on 2026-10-30.
+  # Telegram when the Internet tile turns on, and one closing message after it
+  # has not been on for 15 minutes. Jane said yes to an alert at her 3% line on
+  # 2026-10-30.
   #
   # On 2026-10-20 she turned down a Telegram alert because a dead internet
   # cannot deliver one. That still holds for a dead internet, which is caught
   # off-site instead: the Railway Uptime Kuma pages PagerDuty when the Green's
   # 5-minute heartbeat stops. Partial loss usually still lets a message
-  # through. If the first message does not get through, the recovery message
+  # through. If the first message does not get through, the closing message
   # still says when the alert went off.
   #
-  # One episode sends at most two messages. The start alert is skipped while
-  # an episode is open (alerted, not yet recovered), so a 10-minute average
+  # The tile needs BOTH targets at 3%, so "the tile is off" only says that at
+  # least one of them is under it. The closing message therefore reads each
+  # target again and says whether both recovered or only one did.
+  #
+  # While ping results are missing the tile is unavailable, and for the first
+  # five minutes after they return it is unknown. Neither says anything about the
+  # internet. The episode then stays open: no closing message, and no second alert
+  # if the results come back bad. Only after 6 hours without results does the
+  # closing message say that the recovery is unknown.
+  #
+  # One alert gets at most one closing message. The start alert is skipped while
+  # an episode is open (alerted, not yet closed), so a 10-minute average
   # wobbling around 3% does not repeat it. An episode older than 6 hours no
-  # longer blocks a new alert, so a missed recovery cannot silence it for good.
+  # longer blocks a new alert, so a missed closing cannot silence it for good.
+  # Then two things do not alert at once. The tile coming straight back on after
+  # a short gap in the results is the same trouble. And in the first 10 minutes
+  # after a restart a restored reading can turn the tile on by itself, so there
+  # the alert waits until the tile has been on for 10 minutes.
   #
   # continue_on_error: a failed send must not raise an automation error,
   # which would set off the error monitor's own Telegram alert.
@@ -126,63 +172,114 @@ automation:
       10 minutes. One message per episode.
     mode: single
     triggers:
+      # From unavailable too: after a short gap in the ping results, the tile can
+      # go straight from unavailable to on. After a longer one, or a restart, it
+      # comes from unknown.
       - trigger: state
         entity_id: binary_sensor.internet_degraded
-        from: "off"
+        from: ["off", "unknown", "unavailable"]
         to: "on"
+      - trigger: state
+        id: still_on
+        entity_id: binary_sensor.internet_degraded
+        to: "on"
+        for:
+          minutes: 10
     conditions:
       - condition: template
         value_template: >-
           {% set started = state_attr(this.entity_id, 'last_triggered') %}
           {% set ended = state_attr('automation.internet_recovered_alert', 'last_triggered') %}
+          {% set running_since = states[this.entity_id].last_changed %}
+          {% set just_restarted = trigger.to_state.last_changed - running_since < timedelta(minutes=10) %}
           {{ started is none
              or (ended is not none and ended > started)
-             or now() - started > timedelta(hours=6) }}
+             or (now() - started > timedelta(hours=6)
+                 and trigger.from_state.state in ['off', 'unknown']
+                 and just_restarted == (trigger.id == 'still_on')) }}
     actions:
+      # What was measured, and from where. Both messages use it.
+      - variables: &readings
+          router: "{{ states('sensor.mikrotik_packet_loss') | float(none) }}"
+          google: "{{ states('sensor.packet_loss_google_dns_10_min') | float(none) }}"
+          cloudflare: "{{ states('sensor.packet_loss_cloudflare_dns_10_min') | float(none) }}"
+          readings: |-
+            Pings lost, measured from the Green:
+            Google, 10 min: {{ 'no reading' if google is none else google ~ '%' }}
+            Cloudflare, 10 min: {{ 'no reading' if cloudflare is none else cloudflare ~ '%' }}
+            Router, 1 min: {{ 'no reading' if router is none else router ~ '%' }}
+            Router to internet: no sensor for this
       - action: notify.send_message
         continue_on_error: true
         target:
           entity_id: notify.telegram_bot_7842566738_7054392448
         data:
           title: Internet losing pings
-          message: >-
-            Over the last 10 minutes, {{ states('sensor.packet_loss_google_dns_10_min') }}%
-            of pings to Google and {{ states('sensor.packet_loss_cloudflare_dns_10_min') }}%
-            to Cloudflare were lost.
-            {{ 'The MikroTik router lost ' ~ states('sensor.mikrotik_packet_loss') ~ '% in the last minute.'
-               if has_value('sensor.mikrotik_packet_loss')
-               else "The MikroTik router's loss is not available right now." }}
+          message: |-
+            {{ readings }}
+
+            {% if router is none -%}
+            Without a router reading, this could be inside the home or past the router.
+            {%- elif router >= 3 -%}
+            The Green is losing pings to the router too, so this may be inside the home.
+            {%- else -%}
+            The Green reaches the router right now, so this is probably the router or past it: modem, cable or Xfinity.
+            {%- endif %}
 
   - id: internet_recovered_alert
     alias: Internet - recovered alert
     description: >-
-      Tells Jane when ping loss has stayed under 3% for 15 minutes after a
-      degraded alert, and how long the trouble lasted.
+      Closes a degraded alert once Google and Cloudflare have not both been at
+      3% loss for 15 minutes, and says whether both recovered or only one did.
+      After 6 hours without ping results it says that the recovery is unknown.
     mode: single
+    # Checked every minute instead of waiting on a state change. Automations
+    # start after the tile does, so after a restart there may be no change left
+    # to see. That used to lose the closing message and hold back the next alert.
     triggers:
-      - trigger: state
-        entity_id: binary_sensor.internet_degraded
-        to: "off"
-        for:
-          minutes: 15
+      - trigger: time_pattern
+        minutes: "/1"
     conditions:
       - condition: template
         value_template: >-
           {% set started = state_attr('automation.internet_degraded_alert', 'last_triggered') %}
           {% set ended = state_attr(this.entity_id, 'last_triggered') %}
+          {% set tile = states.binary_sensor.internet_degraded %}
+          {% set wait = {'off': timedelta(minutes=15), 'unavailable': timedelta(hours=6)} %}
           {{ started is not none
              and (ended is none or started > ended)
-             and now() - started < timedelta(hours=24) }}
+             and now() - started < timedelta(days=7)
+             and tile is not none
+             and tile.state in wait
+             and now() - tile.last_changed >= wait[tile.state] }}
     actions:
+      - variables: *readings
+      - variables:
+          outcome: >-
+            {% if google is none or cloudflare is none %}unknown
+            {% elif google < 3 and cloudflare < 3 %}recovered
+            {% else %}partial{% endif %}
+          went_off: >-
+            {% set at = as_local(state_attr('automation.internet_degraded_alert', 'last_triggered')) %}
+            {{ at.strftime('at %-I:%M %p' if at.date() == now().date() else 'on %b %-d at %-I:%M %p') }}
+          cleared_by: "{{ as_local(states.binary_sensor.internet_degraded.last_changed).strftime('%-I:%M %p') }}"
       - action: notify.send_message
         continue_on_error: true
         target:
           entity_id: notify.telegram_bot_7842566738_7054392448
         data:
-          title: Internet back under 3% loss
-          message: >-
-            {% set started = as_local(state_attr('automation.internet_degraded_alert', 'last_triggered')) %}
-            {% set minutes = ((now() - started).total_seconds() / 60 - 15) | round(0) | int %}
-            Ping loss has been under 3% for 15 minutes. The alert went off at
-            {{ started.strftime('%-I:%M %p') }}, and the loss lasted about
-            {{ [minutes, 1] | max }} minutes after that.
+          title: >-
+            {{ {'recovered': 'Internet back under 3% loss',
+                'partial': 'Internet only partly recovered',
+                'unknown': 'Internet recovery unknown'}[outcome] }}
+          message: |-
+            {{ readings }}
+
+            {% if outcome == 'recovered' -%}
+            Both are back under 3%. The alert went off {{ went_off }}, had cleared by {{ cleared_by }}, and stayed clear for 15 minutes.
+            {%- elif outcome == 'partial' -%}
+            {% set back, still = ('Google', 'Cloudflare') if google < 3 else ('Cloudflare', 'Google') -%}
+            {{ back }} is back under 3%, {{ still }} is not. They share the router, modem and cable, so the loss that is left may be past those. The alert went off {{ went_off }}. {{ still }} alone will not send another one.
+            {%- else -%}
+            Some ping results have been missing for 6 hours, so this cannot say if the internet recovered. The alert went off {{ went_off }}. It cannot go off again until they are back.
+            {%- endif %}
