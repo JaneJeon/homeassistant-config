@@ -377,7 +377,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         entities=[]
         await sensor.async_setup_platform(self.hass,{},entities.extend)
         await platform.async_add_entities(entities)
-        self.assertEqual(len(entities),5)
+        self.assertEqual(len(entities),6)
         self.checks.data['last_run']={'started_at':'2026-10-30T12:00:00+00:00','ended_at':'2026-10-30T13:00:00+00:00','outcome':'completed','backup_id':None,'failed_agents':None,'stage':'cleaning_up','stage_started_at':'2026-10-30T12:59:00+00:00','stages':{'folders':600,'upload_to_agents':3000}}
         self.checks.data['status']='failed'; self.checks.data['last_error']='test failure'; self.checks.changed()
         await asyncio.sleep(0)

@@ -85,12 +85,65 @@ The lists of backups in B2 and in Supervisor can't be used for this. A backup ma
 
 Neither sensor affects backup health. Only a passed content check advances `sensor.native_snapshot_backup_last_validated`.
 
+## On the Overview
+
+This section goes on the System tab, right after Supervisor. It takes the place of the Last backup tile there. Paste it as a new section in the dashboard's raw configuration editor:
+
+```yaml
+type: grid
+cards:
+  - type: heading
+    heading: Backups
+    badges:
+      - type: entity
+        entity: sensor.backup_backup_manager_state
+        tap_action:
+          action: more-info
+        visibility:
+          - condition: state
+            entity: sensor.backup_backup_manager_state
+            state: create_backup
+  - type: tile
+    entity: sensor.native_snapshot_backup_last_attempt
+    name: Last attempt
+    icon: mdi:cloud-upload
+  - type: tile
+    entity: sensor.native_snapshot_backup_last_validated
+    name: Last good
+    icon: mdi:cloud-check
+  - type: tile
+    entity: sensor.native_snapshot_backup_duration
+    name: Duration
+    icon: mdi:timer-outline
+  - type: tile
+    entity: sensor.native_snapshot_backup_duration
+    name: Slowest stage
+    icon: mdi:timer-alert-outline
+    state_content: slowest_stage
+```
+
+Last good is when the newest backup that passed its content check was made. The other three tiles are about the last automatic backup that ended, good or not. Duration covers making and uploading it, not the check afterwards, and is Unknown when it did not finish or did not reach B2. The badge shows only while a backup is being made.
+
+Last attempt says one of these:
+
+- `Good`: this backup is in B2 and passed its own content check.
+- `Good, next overdue`: it did, but no newer backup has passed for 36 hours. The Telegram alert for a stale backup uses the same limit.
+- `Checking` or `Not checked yet`: it was made, but its check has not passed. If the check could not read it, the reason follows, and the check is tried again.
+- `Check failed`: it is in B2, but its contents did not pass. The reason follows.
+- `Failed`: Home Assistant could not make or upload it. The stage follows.
+- `Not in B2`: Home Assistant calls it completed, but B2 was not available.
+- `Interrupted`: Home Assistant stopped before it was done.
+- `Not confirmed`: it completed, but its ID is not known, so no check can be matched to it.
+
+Don't use Home Assistant's own `sensor.backup_last_successful_automatic_backup` for this. It moves forward even when the contents are bad or B2 was not available.
+
 ## States and actions
 
 - `sensor.native_snapshot_backup_status` reports validation state and the latest checked artifact or retrieval error.
 - `sensor.native_snapshot_backup_last_validated` is the creation time of the newest valid artifact, not the time a check ran. Rechecking older data cannot renew the 36-hour freshness clock.
 - `sensor.native_snapshot_backup_last_restore_test` records a separate full restore test and its evidence digest. Archive validation does not establish that restoration was demonstrated.
 - `sensor.native_snapshot_backup_duration` and `sensor.native_snapshot_backup_check_duration` show where the time went, as described above.
+- `sensor.native_snapshot_backup_last_attempt` says whether the last automatic backup can be trusted.
 - `native_snapshot_backups.validate` accepts `backup_id` for an explicit recheck. It requires an administrator when called by a user.
 - `native_snapshot_backups.record_restore_test` accepts a validated `backup_id` and the SHA256 of an independently checked restore evidence report. Call it only after completing the actual isolated restore.
 

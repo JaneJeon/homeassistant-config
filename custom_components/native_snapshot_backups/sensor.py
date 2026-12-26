@@ -1,5 +1,7 @@
 """Archive validation and actual restoration are separate observations."""
 
+from datetime import timedelta
+
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.const import UnitOfTime
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
@@ -13,6 +15,7 @@ LIMITS = {
     "download": "Download from B2",
     "decrypt_and_check": "Decrypting and checking",
 }
+OVERDUE = timedelta(hours=36)  # The same limit as the stale backup alert in automations.yaml
 
 
 async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
@@ -24,6 +27,7 @@ async def async_setup_platform(hass, config, async_add_entities, discovery_info=
     )] + [
         BackupDurationSensor(checks, "duration", "Native snapshot backup duration"),
         CheckDurationSensor(checks, "check_duration", "Native snapshot backup check duration"),
+        LastAttemptSensor(checks, "last_attempt", "Native snapshot backup last attempt"),
     ])
 
 
@@ -131,3 +135,44 @@ class CheckDurationSensor(DurationSensor):
             **describe(timing["stages"])[1], "attempt": timing["attempt"],
             "backup_id": self.report["backup_id"], "started_at": timing["started_at"],
         }
+
+
+class LastAttemptSensor(NativeBackupSensor):
+    """Whether the last automatic backup can be trusted, in words.
+
+    It matches the backup to its own content check by ID, so nobody has to compare IDs.
+    Only a backup whose own check passed is good.
+    """
+
+    def __init__(self, checks, key, name):
+        super().__init__(checks, key, name)
+        self._attr_device_class = None
+
+    @property
+    def native_value(self):
+        run = self.checks.data.get("last_run")
+        return self.verdict(run)[:255] if run else None
+
+    def verdict(self, run):
+        if run["outcome"] == "failed":
+            return f"Failed: {failed_stage(run)}"
+        if any(agent.startswith("backblaze_b2.") for agent in run["failed_agents"] or []):
+            return "Not in B2"
+        backup_id = run["backup_id"]
+        if backup_id is None:
+            return "Interrupted" if run["outcome"] == "interrupted" else "Not confirmed: Home Assistant did not say which backup it made"
+        report = self.checks.data["attempts"].get(backup_id, {})
+        if report.get("status") == "valid":
+            # A good backup says nothing about the ones that should have followed it.
+            age = dt_util.utcnow() - dt_util.parse_datetime(self.checks.data["last_validated"])
+            return "Good, next overdue" if age > OVERDUE else "Good"
+        if self.checks.checking_id == backup_id:
+            return "Checking"
+        if report and not report["retryable"]:
+            return f"Check failed: {report['error']}"
+        reason = self.checks.data.get("scan_error") or report.get("error")
+        return f"Not checked yet: {reason}" if reason else "Not checked yet"
+
+    @property
+    def extra_state_attributes(self):
+        return {"backup_id": (self.checks.data.get("last_run") or {}).get("backup_id")}

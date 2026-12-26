@@ -39,6 +39,9 @@ jobs:
             docker run --rm --network none -v "$PWD:/repo:ro" --entrypoint python3 \
               "ghcr.io/home-assistant/home-assistant:${version}" \
               /repo/tools/test_native_backup_timing.py
+            docker run --rm --network none -v "$PWD:/repo:ro" --entrypoint python3 \
+              "ghcr.io/home-assistant/home-assistant:${version}" \
+              /repo/tools/test_native_backup_overview.py
           done
 
       - name: WittCam camera, time-lapse, and runtime checks
