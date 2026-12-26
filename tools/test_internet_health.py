@@ -5,7 +5,8 @@ packages/internet_health.yaml, the Ping integration, the template and statistics
 sensors, the recorder, state restore, and the two automations. Only three things
 are fake: the answer to a ping, the clock, and the Telegram entity.
 
-No network, no secrets, no messages sent. Forty minutes take about a second.
+No network, no secrets, no messages sent. Forty minutes take about a second. The two
+targets have reserved documentation addresses (RFC 5737), never the real ones.
 """
 
 import asyncio
@@ -51,7 +52,8 @@ dt_util.now = lambda time_zone=None: datetime.fromtimestamp(
 )
 
 from homeassistant import bootstrap, config as conf_util, loader  # noqa: E402
-from homeassistant.components import notify  # noqa: E402
+from homeassistant.components import network, notify  # noqa: E402
+from homeassistant.const import MAJOR_VERSION, MINOR_VERSION  # noqa: E402
 from homeassistant.core import HomeAssistant  # noqa: E402
 from homeassistant.exceptions import HomeAssistantError  # noqa: E402
 from homeassistant.helpers import entity_registry as er, restore_state  # noqa: E402
@@ -59,7 +61,7 @@ from homeassistant.helpers.recorder import get_instance  # noqa: E402
 from icmplib import Host  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
-GOOGLE, CLOUDFLARE = "8.8.8.8", "1.1.1.1"
+GOOGLE, CLOUDFLARE = "192.0.2.8", "192.0.2.1"
 TARGETS = {GOOGLE: "google_dns", CLOUDFLARE: "cloudflare_dns"}
 TILE = "binary_sensor.internet_degraded"
 ROUTER = "sensor.mikrotik_packet_loss"
@@ -69,6 +71,15 @@ LOSING = "Internet losing pings"
 RECOVERED = "Internet back under 3% loss"
 PARTLY = "Internet only partly recovered"
 UNKNOWN = "Internet recovery unknown"
+
+# Home Assistant also contacts its makers and GitHub by itself, and looks up its own
+# address by way of a public one. Leave those parts out, and keep the lookup local.
+bootstrap.DEFAULT_INTEGRATIONS = bootstrap.DEFAULT_INTEGRATIONS - {
+    "analytics",
+    "brands",
+    "marketplace",
+}
+network.PUBLIC_TARGET_IP = network.MDNS_TARGET_IP = network.util.MDNS_TARGET_IP = "127.0.0.1"
 
 
 class SkippingLoop(asyncio.SelectorEventLoop):
@@ -107,6 +118,7 @@ class FakeInternet:
 
     def __init__(self):
         self.loss = {GOOGLE: 0, CLOUDFLARE: 0}
+        self.results = {GOOGLE: [], CLOUDFLARE: []}
         self.instant = True
         self.stopping = asyncio.Event()
 
@@ -122,6 +134,7 @@ class FakeInternet:
         loss = self.loss[address]
         if loss == "fails":
             raise OSError("ping could not run")
+        self.results[address].append(time.time())
         return Host(address, 100, [12.0] * (100 - loss))
 
     async def wait(self, seconds):
@@ -154,6 +167,7 @@ class InternetHealthTest(unittest.IsolatedAsyncioTestCase):
             "notify:\n"
         )
         self.sent = []
+        self.tile_states = None
         self.hass = None
         self.internet = FakeInternet()
         for target, replacement in {
@@ -194,12 +208,14 @@ class InternetHealthTest(unittest.IsolatedAsyncioTestCase):
         await self.minutes(12)
         self.assertEqual(self.tile, "off")
         self.assertEqual(self.sent, [])
+        self.tile_states = ["off"]
 
     async def ping(self, *args, **kwargs):
         return await self.internet.ping(*args, **kwargs)
 
     async def start_core(self):
         self.hass = hass = HomeAssistant(str(self.root))
+        hass.config.skip_pip = True
         loader.async_setup(hass)
         self.internet.instant = True
         config = await conf_util.async_hass_config_yaml(hass)
@@ -253,12 +269,26 @@ class InternetHealthTest(unittest.IsolatedAsyncioTestCase):
         end = loop.time() + count * 60
         while True:
             await self.settle()
+            self.look()
             due = loop.next_timer()
             if due is None or due > end:
                 Clock.skipped += max(0, end - loop.time())
                 await self.settle()
+                self.look()
                 return
             Clock.skipped += max(0, due - loop.time())
+
+    def look(self):
+        """Note what the tile says. In every test, OK needs results from both targets."""
+        if self.tile_states is None:
+            return
+        if self.tile_states[-1:] != [self.tile]:
+            self.tile_states.append(self.tile)
+        if self.tile == "off":
+            for address, results in self.internet.results.items():
+                recent = [at for at in results if time.time() - at < 10 * 60]
+                # A check takes 60 to 90 seconds, so five minutes hold at least four.
+                self.assertGreaterEqual(len(recent), 4, f"OK without results from {address}")
 
     def loss(self, google, cloudflare):
         self.internet.loss = {GOOGLE: google, CLOUDFLARE: cloudflare}
@@ -269,6 +299,12 @@ class InternetHealthTest(unittest.IsolatedAsyncioTestCase):
     async def during(self, count, google, cloudflare):
         self.loss(google, cloudflare)
         await self.minutes(count)
+
+    async def tiles(self, count, google, cloudflare):
+        """The same, and return what the tile said, in order."""
+        self.tile_states = []
+        await self.during(count, google, cloudflare)
+        return self.tile_states
 
     async def alert(self):
         """Both targets lose 8% until the phone hears about it."""
@@ -339,6 +375,83 @@ class InternetHealthTest(unittest.IsolatedAsyncioTestCase):
                     reading, conclusion, "Router to internet: no sensor for this"
                 )
                 await self.during(30, 0, 0)
+
+    # OK is a finding, not a default
+
+    async def test_loss_that_goes_on_after_a_gap_never_reads_as_ok(self):
+        for minutes, gap in ((7, "fails"), (8, "hangs"), (40, "fails"), (40, "hangs")):
+            with self.subTest(minutes=minutes, gap=gap):
+                self.sent.clear()
+                await self.alert()
+                await self.during(minutes, gap, gap)
+                shown = await self.tiles(10, 8, 8)
+                self.assertNotIn("off", shown)
+                self.assertEqual(shown[-2:], ["unknown", "on"])
+                self.assertSent(LOSING)
+                await self.during(40, 0, 0)
+
+    async def test_ok_comes_back_after_five_minutes_of_results(self):
+        # Two targets are measured, and it takes both to be bad. So OK after a gap
+        # also covers one target that still loses pings, and the message says so.
+        for cloudflare, closing in ((0, RECOVERED), (8, PARTLY)):
+            with self.subTest(cloudflare=cloudflare):
+                self.sent.clear()
+                await self.alert()
+                await self.during(40, "fails", "fails")
+                self.assertEqual(await self.tiles(4, 0, cloudflare), ["unavailable", "unknown"])
+                self.assertEqual(await self.tiles(4, 0, cloudflare), ["unknown", "off"])
+                self.assertEqual(await self.tiles(30, 0, cloudflare), ["off"])
+                self.assertSent(LOSING, closing)
+                # New trouble is a new alert.
+                self.assertEqual(await self.tiles(10, 8, 8), ["off", "on"])
+                self.assertSent(LOSING, closing, LOSING)
+                await self.during(30, 0, 0)
+
+    async def test_trouble_that_starts_in_a_gap_does_not_read_as_ok(self):
+        # The last good readings are still in the averages, on the far side of the gap.
+        # After a gap of 3 or 4 minutes there are enough of them to keep the tile off
+        # for about two minutes more. Without a gap, such trouble takes four to show.
+        for minutes in (6, 7, 40):
+            with self.subTest(minutes=minutes):
+                self.sent.clear()
+                await self.during(minutes, "fails", "fails")
+                shown = await self.tiles(15, 8, 8)
+                self.assertNotIn("off", shown)
+                self.assertEqual(shown[-1], "on")
+                self.assertSent(LOSING)
+                await self.during(40, 0, 0)
+
+    async def test_a_gap_on_one_target_is_a_gap(self):
+        await self.during(40, 0, "fails")
+        self.assertEqual(await self.tiles(10, 0, 0), ["unavailable", "unknown", "off"])
+        self.assertSent()
+
+    async def test_a_short_gap_needs_no_new_wait(self):
+        await self.during(3, "fails", "fails")
+        self.assertEqual(await self.tiles(60, 0, 0), ["unavailable", "off"])
+
+    async def test_a_restart_or_a_config_deploy_is_not_a_recovery(self):
+        async def deploy():
+            await self.hass.services.async_call("homeassistant", "reload_all", blocking=True)
+
+        for name, interrupt in (
+            ("restart", self.restart),
+            ("power cut", lambda: self.restart(killed=True)),
+            ("deploy", deploy),
+        ):
+            with self.subTest(name):
+                self.sent.clear()
+                await self.alert()
+                await interrupt()
+                shown = await self.tiles(10, 8, 8)
+                self.assertNotIn("off", shown)
+                self.assertEqual(shown[-2:], ["unknown", "on"])
+                await self.during(40, 0, 0)
+                self.assertSent(LOSING, RECOVERED)
+                await interrupt()
+                shown = await self.tiles(10, 0, 0)
+                self.assertEqual(shown[-2:], ["unknown", "off"])
+                self.assertSent(LOSING, RECOVERED)
 
     # No extra messages
 
@@ -499,17 +612,33 @@ class InternetHealthTest(unittest.IsolatedAsyncioTestCase):
                 self.assertSent(LOSING, LOSING, RECOVERED)
 
     async def test_restart_during_a_total_loss(self):
-        # The Ping integration makes no loss sensor when its first check gets no
-        # reply, so there is nothing to judge a recovery by until the next start.
-        await self.during(12, 100, 100)
-        await self.restart()
-        await self.during(10, 100, 100)
-        await self.during(60, 0, 0)
-        self.assertEqual(self.tile, "unavailable")
-        self.assertSent(LOSING)
-        await self.restart()
-        await self.during(40, 0, 0)
-        self.assertSent(LOSING, RECOVERED)
+        # Up to 2026.10, the Ping integration makes no loss sensor when its first
+        # check gets no reply. Partial loss is then invisible until the next start,
+        # and the tile must say so. Since 2026.11 it makes one that reads 100%.
+        makes_sensor = (MAJOR_VERSION, MINOR_VERSION) >= (2026, 11)
+        for after in (8, 0):
+            with self.subTest(after=after):
+                self.sent.clear()
+                await self.during(12, 100, 100)
+                await self.restart()
+                await self.during(10, 100, 100)
+                # Check the version rule against what Ping really did, so that this
+                # test fails when Ping changes again, and does not pass by luck.
+                for name in TARGETS.values():
+                    sensor = self.hass.states.get(f"sensor.ping_{name}_packet_loss").state
+                    self.assertEqual(sensor, "100.0" if makes_sensor else "unavailable")
+                shown = await self.tiles(60, after, after)
+                if not makes_sensor:
+                    self.assertEqual(shown, ["on", "unknown", "unavailable"])
+                    self.assertSent(LOSING)
+                    await self.restart()
+                    shown = await self.tiles(40, after, after)
+                    self.assertEqual(shown[-2:], ["unknown", "on" if after else "off"])
+                else:
+                    self.assertEqual(shown, ["on"] if after else ["on", "off"])
+                self.assertSent(*[LOSING] if after else [LOSING, RECOVERED])
+                await self.during(40, 0, 0)
+                self.assertSent(LOSING, RECOVERED)
 
 
 if __name__ == "__main__":
