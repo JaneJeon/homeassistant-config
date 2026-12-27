@@ -1,0 +1,118 @@
+# Tells Jane when the home cluster (the Dells) has no recent backup.
+#
+# Velero, on the cluster, backs up to Backblaze every night at 10:00 UTC and on
+# Sundays at 12:00 UTC (JaneJeon/home, charts/velero/values.yaml). Its log is in
+# the cluster's VictoriaLogs, which the Green can already reach. So this only
+# asks when each kind of backup last finished. A backup that failed, finished
+# with errors, got stuck or never started all look the same here: no new time.
+#
+# The line it looks for is "Marking backup velero-nightly-<start> Finalizing".
+# Velero 1.19 writes it once every volume is uploaded and nothing went wrong. If
+# anything did, the last word is "FinalizingPartiallyFailed", which doesn't match.
+# Two limits:
+#   - Velero never logs its very last step, storing the finished list of what it
+#     backed up. If Backblaze stops answering right then, that night still looks
+#     fine here, and only the next one is missed.
+#   - It doesn't prove that a backup can be restored.
+# If an update changes the wording, or the logs no longer reach back a week, the
+# alert goes off although the backups may be fine.
+#
+# A backup made by hand counts only if it carries the schedule's name, and then
+# it is the same copy. A weekly one never counts as a nightly one.
+#
+# What the two sensors can say:
+#   a time       when the newest one finished
+#   unknown      VictoriaLogs answered, and has none from the last 9 days
+#   unavailable  VictoriaLogs didn't answer, so nothing is known about backups
+
+rest:
+  - resource: http://logs.home.arpa:9428/select/logsql/stats_query
+    params:
+      # The stream filter leaves out other programs that quote the line, such as
+      # the log of whoever searches for it. Only a backup's first line counts:
+      # Velero writes it again each time it has to retry that last step, which
+      # would make one stuck backup look new for days.
+      query: >-
+        _time:9d {k8s.namespace.name="velero"} "Marking backup" Finalizing
+        | extract "Marking backup velero-<kind>-<start> Finalizing" from _msg
+        | filter kind:in(nightly, weekly)
+        | stats by (kind, start) min(_time) first
+        | stats by (kind) max(first) finished
+    scan_interval: 300
+    timeout: 20
+    sensor:
+      - name: Dell nightly backup finished
+        unique_id: dell_nightly_backup_finished
+        device_class: timestamp
+        icon: mdi:backup-restore
+        availability: &answered "{{ value_json is defined and value_json.status == 'success' }}"
+        value_template: >-
+          {{ (value_json.data.result | selectattr('metric.kind', 'eq', 'nightly')
+              | map(attribute='value') | first | default([none, none], true))[1] }}
+      - name: Dell weekly backup finished
+        unique_id: dell_weekly_backup_finished
+        device_class: timestamp
+        icon: mdi:backup-restore
+        availability: *answered
+        value_template: >-
+          {{ (value_json.data.result | selectattr('metric.kind', 'eq', 'weekly')
+              | map(attribute='value') | first | default([none, none], true))[1] }}
+
+automation:
+  # Checked every 5 minutes from 9 AM to 10 PM, like the config repo alerts, so
+  # that a restart at 9 can't skip it. That is hours after both backups should
+  # be done, and not in the middle of the night: the older copies are still in
+  # Backblaze. It says so again every morning until a backup finishes.
+  #
+  # While both ping targets lose everything, it waits, because Telegram can't be
+  # reached and the message for that day would be lost. These two sensors become
+  # unavailable after 3 minutes without a result, and that doesn't hold it back.
+  #
+  # continue_on_error is for the same reason as in internet_health.yaml: a failed
+  # send must not set off the error monitor's own Telegram alert.
+  - id: dell_backup_alert
+    alias: Dells - backup alert
+    description: >-
+      Tells Jane in the morning when no nightly or weekly backup of the Dells
+      has finished on time, or when VictoriaLogs hasn't answered for 2 hours, so
+      that nobody can tell.
+    mode: single
+    triggers:
+      - trigger: time_pattern
+        minutes: "/5"
+    variables:
+      # One sentence for each thing that is wrong, or nothing. Each backup may be
+      # 2 hours later than the one before it.
+      problems: >-
+        {% set ns = namespace(silent=false, late=[]) %}
+        {% for kind, hours in [('nightly', 24 + 2), ('weekly', 7 * 24 + 2)] %}
+          {% set s = states['sensor.dell_' ~ kind ~ '_backup_finished'] %}
+          {% if s is none or s.state == 'unavailable' %}
+            {% if now() - (s or states[this.entity_id]).last_changed > timedelta(hours=2) %}
+              {% set ns.silent = true %}
+            {% endif %}
+          {% elif s.state == 'unknown' %}
+            {% set ns.late = ns.late + ['The logs of the last 9 days show no finished ' ~ kind ~ ' backup.'] %}
+          {% elif now() - as_datetime(s.state) > timedelta(hours=hours) %}
+            {% set ns.late = ns.late + ['No ' ~ kind ~ ' backup has finished since '
+              ~ as_local(as_datetime(s.state)).strftime('%a, %b %-d at %-I:%M %p') ~ '.'] %}
+          {% endif %}
+        {% endfor %}
+        {{ (['The log server on the Dells has not answered for 2 hours, so I cannot tell if they were backed up.']
+            if ns.silent else []) + ns.late }}
+    conditions:
+      - condition: template
+        value_template: >-
+          {% set last = state_attr(this.entity_id, 'last_triggered') %}
+          {{ problems and 9 <= now().hour < 22
+             and (last is none or as_local(last).date() < now().date())
+             and not (states('sensor.packet_loss_google_dns') | float(0) == 100
+                      and states('sensor.packet_loss_cloudflare_dns') | float(0) == 100) }}
+    actions:
+      - action: notify.send_message
+        continue_on_error: true
+        target:
+          entity_id: notify.telegram_bot_7842566738_7054392448
+        data:
+          title: Dell backups need a look
+          message: "{{ problems | join(' ') }}"
