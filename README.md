@@ -63,3 +63,5 @@ Backup health uses `sensor.native_snapshot_backup_last_validated`. A completed u
 - Behind: `sensor.config_repo_head` differing from `sensor.config_repo_github_master` for 15 minutes sends a Telegram alert: pulls are failing.
 
 All of these check every 5 minutes, so they also catch a problem that already existed when HA started. Each alert repeats every 12 hours while the problem lasts.
+
+Backups of the home cluster (the Dells) have their own alert, in `packages/cluster_backup.yaml`. If no nightly or weekly one has finished on time, or VictoriaLogs has not answered for 2 hours, Telegram says so at 9 AM Pacific, and again every morning until that changes.
