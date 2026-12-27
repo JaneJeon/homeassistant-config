@@ -49,6 +49,7 @@ REPO = Path(__file__).resolve().parents[1]
 ALERT = "automation.dells_backup_alert"
 TELEGRAM = "notify.telegram_bot_7842566738_7054392448"
 NIGHTLY = "sensor.dell_nightly_backup_finished"
+PINGS = ("binary_sensor.ping_google_dns", "binary_sensor.ping_cloudflare_dns")
 
 # A Monday. Backups run at 2 AM Pacific, and on Sundays at 4 AM too.
 MORNING = datetime.fromisoformat("2026-12-07T09:00:00-08:00")
@@ -162,6 +163,26 @@ class ClusterBackupTest(unittest.IsolatedAsyncioTestCase):
         ])
         self.logs(nightly="2026-12-09T10:06:12.345Z", weekly=SUNDAY)
         self.assertEqual(await self.check(days=1), [])
+
+    async def test_a_message_late_in_the_day_does_not_delay_the_next_one(self):
+        self.logs(nightly="2026-12-05T10:06:12.345Z", weekly=SUNDAY)
+        self.assertEqual(len(await self.check(hours=12, minutes=5)), 1)
+        self.assertEqual(await self.check(hours=11, minutes=54), [])
+        self.assertEqual(len(await self.check(minutes=1)), 1)
+
+    async def test_it_waits_while_the_internet_is_down(self):
+        self.logs(nightly=THE_NIGHT_BEFORE, weekly=SUNDAY)
+        for target in PINGS:
+            self.hass.states.async_set(target, "off")
+        self.assertEqual(await self.check(), [])
+        self.hass.states.async_set(PINGS[0], "on")
+        self.assertEqual(len(await self.check(hours=3)), 1)
+
+    async def test_missing_ping_results_do_not_hold_it_back(self):
+        self.logs(nightly=THE_NIGHT_BEFORE, weekly=SUNDAY)
+        for target in PINGS:
+            self.hass.states.async_set(target, "unavailable")
+        self.assertEqual(len(await self.check()), 1)
 
     async def test_a_missing_sunday_is_reported_although_the_night_was_fine(self):
         self.logs(nightly=THE_NIGHT_BEFORE, weekly=THE_SUNDAY_BEFORE)

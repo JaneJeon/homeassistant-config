@@ -11,9 +11,11 @@
 # anything did, the last word is "FinalizingPartiallyFailed", which doesn't match.
 # Two limits:
 #   - Velero never logs its very last step, storing the finished list of what it
-#     backed up. If only that failed, this wouldn't show it.
+#     backed up. If Backblaze stops answering right then, that night still looks
+#     fine here, and only the next one is missed.
 #   - It doesn't prove that a backup can be restored.
-# If an update changes the wording, the alert goes off. It can't go quiet.
+# If an update changes the wording, or the logs no longer reach back a week, the
+# alert goes off although the backups may be fine.
 #
 # A backup made by hand counts only if it carries the schedule's name, and then
 # it is the same copy. A weekly one never counts as a nightly one.
@@ -27,12 +29,15 @@ rest:
   - resource: http://logs.home.arpa:9428/select/logsql/stats_query
     params:
       # The stream filter leaves out other programs that quote the line, such as
-      # the log of whoever searches for it.
+      # the log of whoever searches for it. Only a backup's first line counts:
+      # Velero writes it again each time it has to retry that last step, which
+      # would make one stuck backup look new for days.
       query: >-
         _time:9d {k8s.namespace.name="velero"} "Marking backup" Finalizing
         | extract "Marking backup velero-<kind>-<start> Finalizing" from _msg
         | filter kind:in(nightly, weekly)
-        | stats by (kind) max(_time) finished
+        | stats by (kind, start) min(_time) first
+        | stats by (kind) max(first) finished
     scan_interval: 300
     timeout: 20
     sensor:
@@ -58,6 +63,13 @@ automation:
   # that a restart at 9 can't skip it. That is hours after both backups should
   # be done, and not in the middle of the night: the older copies are still in
   # Backblaze. It says so again every morning until a backup finishes.
+  #
+  # While neither ping target answers, it waits, because Telegram can't be reached
+  # and the message for that day would be lost. Anything else, such as no ping
+  # results at all, doesn't hold it back.
+  #
+  # continue_on_error is for the same reason as in internet_health.yaml: a failed
+  # send must not set off the error monitor's own Telegram alert.
   - id: dell_backup_alert
     alias: Dells - backup alert
     description: >-
@@ -93,9 +105,12 @@ automation:
         value_template: >-
           {% set last = state_attr(this.entity_id, 'last_triggered') %}
           {{ problems and 9 <= now().hour < 22
-             and (last is none or now() - last > timedelta(hours=23)) }}
+             and (last is none or as_local(last).date() < now().date())
+             and not (is_state('binary_sensor.ping_google_dns', 'off')
+                      and is_state('binary_sensor.ping_cloudflare_dns', 'off')) }}
     actions:
       - action: notify.send_message
+        continue_on_error: true
         target:
           entity_id: notify.telegram_bot_7842566738_7054392448
         data:
