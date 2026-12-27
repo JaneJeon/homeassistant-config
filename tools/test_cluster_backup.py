@@ -49,7 +49,7 @@ REPO = Path(__file__).resolve().parents[1]
 ALERT = "automation.dells_backup_alert"
 TELEGRAM = "notify.telegram_bot_7842566738_7054392448"
 NIGHTLY = "sensor.dell_nightly_backup_finished"
-PINGS = ("binary_sensor.ping_google_dns", "binary_sensor.ping_cloudflare_dns")
+PINGS = ("sensor.packet_loss_google_dns", "sensor.packet_loss_cloudflare_dns")
 
 # A Monday. Backups run at 2 AM Pacific, and on Sundays at 4 AM too.
 MORNING = datetime.fromisoformat("2026-12-07T09:00:00-08:00")
@@ -173,9 +173,9 @@ class ClusterBackupTest(unittest.IsolatedAsyncioTestCase):
     async def test_it_waits_while_the_internet_is_down(self):
         self.logs(nightly=THE_NIGHT_BEFORE, weekly=SUNDAY)
         for target in PINGS:
-            self.hass.states.async_set(target, "off")
+            self.hass.states.async_set(target, "100")
         self.assertEqual(await self.check(), [])
-        self.hass.states.async_set(PINGS[0], "on")
+        self.hass.states.async_set(PINGS[0], "8.0")
         self.assertEqual(len(await self.check(hours=3)), 1)
 
     async def test_missing_ping_results_do_not_hold_it_back(self):

@@ -64,9 +64,9 @@ automation:
   # be done, and not in the middle of the night: the older copies are still in
   # Backblaze. It says so again every morning until a backup finishes.
   #
-  # While neither ping target answers, it waits, because Telegram can't be reached
-  # and the message for that day would be lost. Anything else, such as no ping
-  # results at all, doesn't hold it back.
+  # While both ping targets lose everything, it waits, because Telegram can't be
+  # reached and the message for that day would be lost. These two sensors become
+  # unavailable after 3 minutes without a result, and that doesn't hold it back.
   #
   # continue_on_error is for the same reason as in internet_health.yaml: a failed
   # send must not set off the error monitor's own Telegram alert.
@@ -106,8 +106,8 @@ automation:
           {% set last = state_attr(this.entity_id, 'last_triggered') %}
           {{ problems and 9 <= now().hour < 22
              and (last is none or as_local(last).date() < now().date())
-             and not (is_state('binary_sensor.ping_google_dns', 'off')
-                      and is_state('binary_sensor.ping_cloudflare_dns', 'off')) }}
+             and not (states('sensor.packet_loss_google_dns') | float(0) == 100
+                      and states('sensor.packet_loss_cloudflare_dns') | float(0) == 100) }}
     actions:
       - action: notify.send_message
         continue_on_error: true
