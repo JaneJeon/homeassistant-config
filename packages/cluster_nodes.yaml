@@ -1,0 +1,111 @@
+# Tells Jane when one of the Dells, the home cluster's machines, stops answering.
+#
+# The Green asks, because the cluster can't say this itself: it needs both Dells,
+# and its own monitoring runs on them.
+#
+# Every minute the Green pings each Dell three times, at its fixed address
+# (JaneJeon/home, terraform/networking/cluster-network.json). The router lets
+# these pings through (router/firewall/cluster.tf, next to that file).
+#
+# What the two sensors can say:
+#   on        at least one ping came back
+#   off       none came back: the Dell is off, crashed or unplugged, or the way
+#             to it is broken. When both are off, it is more likely the way.
+#   unknown   ping itself didn't run, so nothing is known about the Dell
+#
+# Answering a ping only means that the machine is up, not that its apps are.
+
+command_line:
+  - binary_sensor:
+      name: optiplex-1 answers
+      unique_id: optiplex_1_answers
+      device_class: connectivity
+      command: ping -c 3 -W 2 10.222.249.11 > /dev/null; case $? in 0) echo ON;; 1) echo OFF;; esac
+      scan_interval: 60
+  - binary_sensor:
+      name: optiplex-2 answers
+      unique_id: optiplex_2_answers
+      device_class: connectivity
+      command: ping -c 3 -W 2 10.222.249.12 > /dev/null; case $? in 0) echo ON;; 1) echo OFF;; esac
+      scan_interval: 60
+
+# Which Dells the last message said are down. Home Assistant keeps it over a
+# restart, so a restart neither repeats a message nor forgets one.
+input_text:
+  dells_reported_down:
+    name: Dells reported down
+    icon: mdi:server-off
+
+automation:
+  # A Dell counts as down after 5 minutes without an answer, and as back after 5
+  # minutes with one. A restart takes about two, so it doesn't count. Whenever
+  # that differs from what Jane was last told, she gets one message.
+  #
+  # What she was told changes only after the message has gone out. So a send that
+  # fails is tried again a minute later, and must stop the run: no
+  # continue_on_error here. It doesn't try while
+  #   - Telegram or the note of what she was told is missing or unavailable, as
+  #     after a power cut. Home Assistant skips such an entity without an error,
+  #     so the run would go on and note a message that never went out.
+  #   - both ping targets on the internet lose everything: Telegram can't be
+  #     reached.
+  #
+  # The daily reminder is the backup alert (cluster_backup.yaml): without both
+  # Dells no backup finishes.
+  - id: dell_down_alert
+    alias: Dells - down alert
+    description: >-
+      Tells Jane when a Dell has not answered pings for 5 minutes, and when it
+      has answered again for 5 minutes.
+    mode: single
+    triggers:
+      - trigger: time_pattern
+        minutes: "/1"
+    variables:
+      dells: [optiplex-1, optiplex-2]
+      reported: "{{ dells | select('in', states('input_text.dells_reported_down')) | list }}"
+      # An unknown sensor, or a change less than 5 minutes old, leaves a Dell as
+      # it was reported.
+      down: >-
+        {% set ns = namespace(down=[]) %}
+        {% for dell in dells %}
+          {% set sensor = states['binary_sensor.' ~ dell | slugify ~ '_answers'] %}
+          {% set settled = sensor is not none and now() - sensor.last_changed >= timedelta(minutes=5) %}
+          {% if settled and sensor.state in ['on', 'off'] %}
+            {% set is_down = sensor.state == 'off' %}
+          {% else %}
+            {% set is_down = dell in reported %}
+          {% endif %}
+          {% set ns.down = ns.down + ([dell] if is_down else []) %}
+        {% endfor %}
+        {{ ns.down }}
+    conditions:
+      - condition: template
+        value_template: >-
+          {{ down != reported
+             and not (states('sensor.packet_loss_google_dns') | float(0) == 100
+                      and states('sensor.packet_loss_cloudflare_dns') | float(0) == 100) }}
+      - condition: template
+        value_template: >-
+          {{ expand('notify.telegram_bot_7842566738_7054392448', 'input_text.dells_reported_down')
+             | rejectattr('state', 'eq', 'unavailable') | list | count == 2 }}
+    actions:
+      - action: notify.send_message
+        target:
+          entity_id: notify.telegram_bot_7842566738_7054392448
+        data:
+          title: >-
+            {{ ['Both Dells answer again', down | join ~ ' is down', 'Neither Dell answers'][down | count] }}
+          message: >-
+            {% if down | count == 0 %}
+            optiplex-1 and optiplex-2 have both answered pings for 5 minutes. The cluster's apps can take a little longer.
+            {% elif down | count == 1 %}
+            {{ down | join }} has not answered pings for at least 5 minutes, so it is probably off, crashed or unplugged. The cluster needs both Dells: until it is back, whatever ran on it is down and can't move to the other one.
+            {% else %}
+            optiplex-1 and optiplex-2 have not answered pings for at least 5 minutes. Either both are off, or the network between them and the Green is broken.
+            {% endif %}
+      - action: input_text.set_value
+        target:
+          entity_id: input_text.dells_reported_down
+        data:
+          value: "{{ down | join(', ') }}"
