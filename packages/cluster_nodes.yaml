@@ -43,8 +43,12 @@ automation:
   #
   # What she was told changes only after the message has gone out. So a send that
   # fails is tried again a minute later, and must stop the run: no
-  # continue_on_error here. While both ping targets on the internet lose
-  # everything, it doesn't try, because Telegram can't be reached.
+  # continue_on_error here. It doesn't try while
+  #   - Telegram or the note of what she was told is missing or unavailable, as
+  #     after a power cut. Home Assistant skips such an entity without an error,
+  #     so the run would go on and note a message that never went out.
+  #   - both ping targets on the internet lose everything: Telegram can't be
+  #     reached.
   #
   # The daily reminder is the backup alert (cluster_backup.yaml): without both
   # Dells no backup finishes.
@@ -81,6 +85,10 @@ automation:
           {{ down != reported
              and not (states('sensor.packet_loss_google_dns') | float(0) == 100
                       and states('sensor.packet_loss_cloudflare_dns') | float(0) == 100) }}
+      - condition: template
+        value_template: >-
+          {{ expand('notify.telegram_bot_7842566738_7054392448', 'input_text.dells_reported_down')
+             | rejectattr('state', 'eq', 'unavailable') | list | count == 2 }}
     actions:
       - action: notify.send_message
         target:

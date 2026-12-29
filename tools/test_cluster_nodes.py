@@ -183,6 +183,16 @@ class ClusterNodesTest(unittest.IsolatedAsyncioTestCase):
         self.telegram.broken = False
         self.assertEqual(await self.minutes(3), ["optiplex-1 is down"])
 
+    async def test_it_waits_while_telegram_is_not_set_up(self):
+        # Home Assistant skips an unavailable entity without an error, so the
+        # run would go on and note the Dell as reported.
+        self.telegram._attr_available = False
+        self.telegram.async_write_ha_state()
+        self.assertEqual(await self.minutes(10, optiplex_1="OFF"), [])
+        self.telegram._attr_available = True
+        self.telegram.async_write_ha_state()
+        self.assertEqual(await self.minutes(3), ["optiplex-1 is down"])
+
     async def test_a_restart_of_home_assistant_does_not_repeat_or_forget(self):
         self.assertEqual(await self.minutes(6, optiplex_1="OFF"), ["optiplex-1 is down"])
         saved = self.hass.states.get(REPORTED).state
